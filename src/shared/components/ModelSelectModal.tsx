@@ -12,6 +12,7 @@ import { cn } from "@/shared/utils/cn";
 import {
   buildPassthroughAliasModels,
   buildNodeAliasModels,
+  buildProviderAliasModels,
   shouldConfirmSelectAll,
   parseHiddenModelsByProvider,
   isProviderModelHidden,
@@ -100,7 +101,7 @@ type ModelSelectModalProps = {
     providerSpecificData?: unknown;
   }>;
   title?: string;
-  modelAliases?: Record<string, string>;
+  modelAliases?: Record<string, unknown>;
   addedModelValues?: string[];
   multiSelect?: boolean;
   showCombos?: boolean;
@@ -349,10 +350,9 @@ export default function ModelSelectModal({
         // (e.g. "github/gpt-4"), not the public alias (e.g. "gh/"), so we must
         // filter/strip by providerId — matching the sibling custom-provider
         // branch below. (port: decolua/9router#485)
-        const aliasModels = buildPassthroughAliasModels(
-          modelAliases as Record<string, string>,
-          providerId
-        ).filter((am) => !isHiddenForProvider(am.id));
+        const aliasModels = buildPassthroughAliasModels(modelAliases, providerId).filter(
+          (am) => !isHiddenForProvider(am.id)
+        );
 
         // Merge custom models for passthrough providers
         const customEntries = providerCustomModels
@@ -384,11 +384,9 @@ export default function ModelSelectModal({
         const displayName = matchedNode?.name || providerInfo.name;
         const nodePrefix = matchedNode?.prefix || providerId; // Consider a more user-friendly fallback if providerId is a UUID
 
-        const nodeModels = buildNodeAliasModels(
-          modelAliases as Record<string, string>,
-          providerId,
-          nodePrefix
-        ).filter((nm) => !isHiddenForProvider(nm.id));
+        const nodeModels = buildNodeAliasModels(modelAliases, providerId, nodePrefix).filter(
+          (nm) => !isHiddenForProvider(nm.id)
+        );
 
         const fallbackEntries = (
           getCompatibleFallbackModels(providerId, providerCustomModels) || []
@@ -453,6 +451,10 @@ export default function ModelSelectModal({
           ...webTargets,
         ];
 
+        const aliasEntries = buildProviderAliasModels(modelAliases, providerId, alias).filter(
+          (model) => !isHiddenForProvider(model.id)
+        );
+
         // Merge system models with user-added custom models
         const systemEntries = systemModels
           .map((m) => ({
@@ -483,7 +485,7 @@ export default function ModelSelectModal({
           isHidden: isHiddenForProvider,
         });
 
-        const allModels = [...systemEntries, ...customEntries, ...fetchedEntries];
+        const allModels = [...aliasEntries, ...systemEntries, ...customEntries, ...fetchedEntries];
 
         if (allModels.length > 0) {
           groups[providerId] = {
@@ -1113,7 +1115,7 @@ export default function ModelSelectModal({
                   const evidence = probes.evidenceFor(providerId, model.value);
                   return (
                     <Button
-                      key={model.id}
+                      key={`${model.source}:${model.name}:${model.id}:${model.value}`}
                       variant="outline"
                       size="sm"
                       aria-pressed={isSelected}

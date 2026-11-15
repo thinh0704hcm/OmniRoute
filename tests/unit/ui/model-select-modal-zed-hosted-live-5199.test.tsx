@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ModelSelectModal from "@/shared/components/ModelSelectModal";
+import { PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
 
 // zed-hosted ships `models: []` and is discovered live per connection. The combo
 // picker must render the live catalog, the same way it already does for custom
@@ -127,4 +128,52 @@ describe("ModelSelectModal — zed-hosted live catalog (#5199 port)", () => {
     expect(el.textContent).not.toContain("Zed Claude Sonnet");
     expect(el.textContent).not.toContain("Zed GPT Sol");
   });
+});
+
+it("lists distinct aliases beside their built-in target and selects concrete models without key collisions", async () => {
+  const onSelect = vi.fn();
+  const diagnostics = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const el = await render({
+      ...baseProps,
+      onSelect,
+      keepOpenOnSelect: true,
+      activeProviders: [{ provider: "claude", id: "claude-fixture" }],
+      modelAliases: {
+        "Primary Opus": "claude/claude-opus-5-5",
+        "Secondary Opus": { provider: "claude", model: "claude-opus-5-5" },
+      },
+    });
+    for (const name of ["Primary Opus", "Secondary Opus"]) {
+      const button = Array.from(el.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes(name)
+      );
+      expect(button).toBeTruthy();
+      await act(async () => button!.click());
+    }
+    expect(el.textContent).toContain("Claude Opus");
+    expect(onSelect).toHaveBeenCalledTimes(2);
+    for (const [model] of onSelect.mock.calls) {
+      expect(model).toMatchObject({
+        id: "claude-opus-5-5",
+        value: `${PROVIDER_ID_TO_ALIAS.claude}/claude-opus-5-5`,
+        source: "alias",
+      });
+    }
+    expect(
+      diagnostics.mock.calls.some((args) => args.some((arg) => String(arg).includes("same key")))
+    ).toBe(false);
+  } finally {
+    diagnostics.mockRestore();
+  }
+});
+
+it("hides built-in aliases when their concrete target is hidden", async () => {
+  hiddenPayload = { claude: ["claude-opus-5-5"] };
+  const el = await render({
+    ...baseProps,
+    activeProviders: [{ provider: "claude", id: "claude-fixture" }],
+    modelAliases: { "Hidden Opus": "claude/claude-opus-5-5" },
+  });
+  expect(el.textContent).not.toContain("Hidden Opus");
 });

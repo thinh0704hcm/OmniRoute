@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildPassthroughAliasModels } from "../../src/shared/components/modelSelectModalHelpers.ts";
+import {
+  buildNodeAliasModels,
+  buildPassthroughAliasModels,
+} from "../../src/shared/components/modelSelectModalHelpers.ts";
+import * as aliasHelpers from "../../src/shared/components/modelSelectModalHelpers.ts";
 
 // Regression guard for port of decolua/9router#485 (Anurag Saxena).
 //
@@ -46,4 +50,34 @@ test("buildPassthroughAliasModels: tolerates empty / malformed maps", () => {
     buildPassthroughAliasModels({ x: undefined as unknown as string }, "github"),
     []
   );
+});
+
+test("built-in provider aliases accept canonical/public prefixes and object targets", () => {
+  assert.deepEqual(
+    aliasHelpers.buildProviderAliasModels(
+      {
+        Primary: "anthropic/claude-opus-5-5",
+        Secondary: { provider: "an", model: "claude-opus-5-5" },
+        Foreign: "openai/gpt-6",
+        Invalid: null,
+        Empty: { provider: "an", model: " " },
+      },
+      "anthropic",
+      "an"
+    ),
+    [
+      { id: "claude-opus-5-5", name: "Primary", value: "an/claude-opus-5-5", source: "alias" },
+      { id: "claude-opus-5-5", name: "Secondary", value: "an/claude-opus-5-5", source: "alias" },
+    ]
+  );
+});
+
+test("legacy alias helpers accept object targets without changing their result shape", () => {
+  const aliases = { Friendly: { provider: "custom-node", model: "model/path" } };
+  assert.deepEqual(buildPassthroughAliasModels(aliases, "custom-node"), [
+    { id: "model/path", name: "Friendly", value: "custom-node/model/path", source: "alias" },
+  ]);
+  assert.deepEqual(buildNodeAliasModels(aliases, "custom-node", "custom"), [
+    { id: "model/path", name: "Friendly", value: "custom/model/path", source: "alias" },
+  ]);
 });

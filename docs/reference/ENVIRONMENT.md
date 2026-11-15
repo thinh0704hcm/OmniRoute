@@ -2134,3 +2134,12 @@ Used by `scripts/cli/omniroute-media-mcp.mjs`. Set these in the local tool proce
 | Variable | Default | Source File | Description |
 | --- | --- | --- | --- |
 | `OMNIROUTE_SESSION_TTL_MIN` | `15` | `open-sse/services/sessionManager.ts` | Idle TTL in minutes for the in-memory session map. Governs sticky connection reuse (`getSessionConnection`) and the active-sessions views; raising it keeps a session pinned to its connection longer. Read once at startup. Blank, non-numeric or `<= 0` values fall back to the default. |
+
+## Oracle deployment helpers
+
+Set these in the deployment helper process environment.
+
+| Variable | Default | Source File | Description |
+| --- | --- | --- | --- |
+| `OMNIROUTE_REPO_DIR` | `/home/ubuntu/OmniRoute-src` | `scripts/ops/oracle-deploy-remote.sh` | Checkout directory containing the Oracle Compose overlays and deployment helper modules on the remote host. |
+| `OMNIROUTE_TUNNEL_LOCAL_OFFSET` | `10000` | `scripts/ops/oracle-deploy.mjs` | Offset added to the local SSH tunnel port while preserving the remote probe port. Accepts values from `0` to `30000`; `0` uses the remote port number locally. |

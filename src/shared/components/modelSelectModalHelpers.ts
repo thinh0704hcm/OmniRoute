@@ -9,6 +9,36 @@ export type PassthroughAliasModel = {
   source: "alias";
 };
 
+export function buildProviderAliasModels(
+  modelAliases: Record<string, unknown>,
+  providerId: string,
+  providerAlias = providerId,
+  valuePrefix = providerAlias
+): PassthroughAliasModel[] {
+  const models: PassthroughAliasModel[] = [];
+  for (const [name, target] of Object.entries(modelAliases || {})) {
+    let value = typeof target === "string" ? target : "";
+    if (target && typeof target === "object" && !Array.isArray(target)) {
+      const { provider, model } = target as Record<string, unknown>;
+      if (
+        typeof provider === "string" &&
+        provider.trim() &&
+        typeof model === "string" &&
+        model.trim()
+      ) {
+        value = `${provider.trim()}/${model.trim()}`;
+      }
+    }
+    const slash = value.indexOf("/");
+    if (slash <= 0 || slash === value.length - 1) continue;
+    const provider = value.slice(0, slash);
+    if (provider !== providerId && provider !== providerAlias) continue;
+    const id = value.slice(slash + 1);
+    models.push({ id, name, value: `${valuePrefix}/${id}`, source: "alias" });
+  }
+  return models;
+}
+
 /**
  * Build the alias-derived model rows for a passthrough provider.
  *
@@ -22,18 +52,10 @@ export type PassthroughAliasModel = {
  * Inspired by upstream PR decolua/9router#485 (Anurag Saxena).
  */
 export function buildPassthroughAliasModels(
-  modelAliases: Record<string, string>,
+  modelAliases: Record<string, unknown>,
   providerId: string
 ): PassthroughAliasModel[] {
-  const prefix = `${providerId}/`;
-  return Object.entries(modelAliases || {})
-    .filter(([, fullModel]) => typeof fullModel === "string" && fullModel.startsWith(prefix))
-    .map(([aliasName, fullModel]) => ({
-      id: fullModel.replace(prefix, ""),
-      name: aliasName,
-      value: fullModel,
-      source: "alias" as const,
-    }));
+  return buildProviderAliasModels(modelAliases, providerId);
 }
 
 export type NodeAliasModel = {
@@ -59,19 +81,11 @@ export type NodeAliasModel = {
  * Inspired by upstream PR decolua/9router#2247 (wahyuzero).
  */
 export function buildNodeAliasModels(
-  modelAliases: Record<string, string>,
+  modelAliases: Record<string, unknown>,
   providerId: string,
   nodePrefix: string
 ): NodeAliasModel[] {
-  const prefix = `${providerId}/`;
-  return Object.entries(modelAliases || {})
-    .filter(([, fullModel]) => typeof fullModel === "string" && fullModel.startsWith(prefix))
-    .map(([aliasName, fullModel]) => ({
-      id: fullModel.replace(prefix, ""),
-      name: aliasName,
-      value: `${nodePrefix}/${fullModel.replace(prefix, "")}`,
-      source: "alias" as const,
-    }));
+  return buildProviderAliasModels(modelAliases, providerId, providerId, nodePrefix);
 }
 
 /**

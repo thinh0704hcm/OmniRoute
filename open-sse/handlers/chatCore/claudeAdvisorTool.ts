@@ -5,6 +5,14 @@
  * ids (`claude-opus-5-5`) and rejects the whole request with a 400 otherwise.
  */
 
+export function isNativeAdvisorProvider(provider: string): boolean {
+  return (
+    provider === "claude" ||
+    provider === "anthropic" ||
+    provider.startsWith("anthropic-compatible-")
+  );
+}
+
 /** Map an OmniRoute-style Claude model name to Anthropic's id; other names pass through. */
 export function normalizeAdvisorToolModel(model: string): string {
   const name = model.trim().replace(/^[^/]+\/(?=claude-)/, "");
