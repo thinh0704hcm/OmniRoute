@@ -135,6 +135,7 @@ export interface ResolveComboTargetPipelineDeps {
 }
 
 export interface ResolvedComboTargetPipeline {
+  expansionExclusions?: PreDispatchExclusion[];
   orderedTargets: ResolvedComboTarget[];
   /** Sticky-weighted target limit — the attempt loop records sticky success with it. */
   stickyWeightedLimit: number;
@@ -1068,5 +1069,6 @@ export async function resolveComboTargetPipeline(
     preScreenMap,
     quotaShareRelease,
     compatRejectedTargets: continuity.compatRejectedTargets,
+    expansionExclusions,
   };
 }

@@ -5,19 +5,72 @@
  * ids (`claude-opus-5-5`) and rejects the whole request with a 400 otherwise.
  */
 
-export function isNativeAdvisorProvider(provider: string): boolean {
+import { stripContextWindowSuffix } from "../../services/model.ts";
+import { resolveClaudeEffortVariantBase } from "./claudeEffortVariant.ts";
+
+export function isNativeAdvisorProvider(provider: string | null | undefined): boolean {
   return (
     provider === "claude" ||
     provider === "anthropic" ||
-    provider.startsWith("anthropic-compatible-")
+    provider?.startsWith("anthropic-compatible-") === true
   );
 }
 
 /** Map an OmniRoute-style Claude model name to Anthropic's id; other names pass through. */
 export function normalizeAdvisorToolModel(model: string): string {
-  const name = model.trim().replace(/^[^/]+\/(?=claude-)/, "");
+  const name = stripContextWindowSuffix(model.trim())!.replace(/^[^/]+\/(?=claude-)/, "");
   if (!name.startsWith("claude-")) return model;
-  return name.replace(/(\d)\.(\d)/g, "$1-$2");
+  const native = name.replace(/(\d)\.(\d)/g, "$1-$2");
+  return resolveClaudeEffortVariantBase("anthropic", native)?.baseModel ?? native;
+}
+
+/** Resolve configured routes before the synchronous native passthrough boundary. */
+export async function resolveNativeAdvisorToolModels(
+  body: Record<string, unknown>,
+  provider: string,
+  log?: { warn?: (...args: unknown[]) => void } | null
+): Promise<Record<string, unknown>> {
+  if (!isNativeAdvisorProvider(provider) || !Array.isArray(body.tools)) return body;
+  const tools: unknown[] = [];
+  for (const tool of body.tools) {
+    if (!tool || typeof tool !== "object") {
+      tools.push(tool);
+      continue;
+    }
+    const entry = tool as Record<string, unknown>;
+    if (typeof entry.type !== "string" || !entry.type.startsWith("advisor_")) {
+      tools.push(tool);
+      continue;
+    }
+    try {
+      if (typeof entry.model === "string" && entry.model.trim()) {
+        const { getCombosCached } = await import("./comboContextCache.ts");
+        const { getComboFromData, resolveComboTargets } =
+          await import("../../services/combo/comboStructure.ts");
+        const combos = (await getCombosCached()) as Parameters<typeof getComboFromData>[1];
+        const requested = stripContextWindowSuffix(entry.model.trim())!;
+        const combo = getComboFromData(requested, combos);
+        // Native ids need not appear in OmniRoute's catalog or follow a version pattern.
+        if (!combo && requested.startsWith("claude-")) {
+          tools.push({ ...entry, model: normalizeAdvisorToolModel(requested) });
+          continue;
+        }
+        const target = combo ? resolveComboTargets(combo, combos)[0]?.modelStr : requested;
+        const { getModelInfo } = await import("@/sse/services/model");
+        const resolved = target ? await getModelInfo(target) : null;
+        if (isNativeAdvisorProvider(resolved?.provider) && typeof resolved?.model === "string") {
+          tools.push({ ...entry, model: normalizeAdvisorToolModel(resolved.model) });
+          continue;
+        }
+      }
+    } catch {
+      log?.warn?.("ADVISOR", "Advisor model resolution failed; preserving the native declaration");
+      tools.push(tool);
+      continue;
+    }
+    log?.warn?.("ADVISOR", "Advisor tool dropped: configured advisor model is unavailable");
+  }
+  return { ...body, tools };
 }
 
 /**

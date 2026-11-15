@@ -31,9 +31,10 @@ async function runCombo(
     allowed?: boolean;
     isActive?: boolean;
     exhausted?: boolean;
+    resetAt?: string;
     testStatus?: string;
   }>,
-  options: { pin?: boolean; stepAllowlist?: boolean; empty?: boolean } = {}
+  options: { pin?: boolean; stepAllowlist?: boolean; empty?: boolean; available?: boolean } = {}
 ): Promise<{ response: Response; calls: number; dispatched: string[]; connectionIds: string[] }> {
   const provider = `issue-17878-${randomUUID()}`;
   registerQuotaFetcher(provider, async () => ({ used: 10, total: 100, percentUsed: 0.1 }));
@@ -55,7 +56,7 @@ async function runCombo(
       quotaCache.setQuotaCache(row.id, provider, {
         "model-x": {
           remainingPercentage: 0,
-          resetAt: new Date(Date.now() + 3600_000).toISOString(),
+          resetAt: entry.resetAt ?? new Date(Date.now() + 3600_000).toISOString(),
         },
       });
     }
@@ -99,7 +100,7 @@ async function runCombo(
         status: 200,
       });
     },
-    isModelAvailable: async () => true,
+    isModelAvailable: async () => options.available !== false,
     log: noopLog,
     settings: null,
     allCombos: null,
@@ -198,14 +199,92 @@ test("#17878 empty combo retains its configuration error", async () => {
   assert.equal(calls, 0);
 });
 
-test("#17878 exhausted quota is not reported as a recoverable account cooldown", async () => {
+test("#17878 exhausted quota is reported as quota rather than an account cooldown", async () => {
   const { response, calls } = await runCombo("reset-aware", [
     { rateLimitedUntil: new Date(Date.now() + 60_000).toISOString(), exhausted: true },
   ]);
-  assert.equal(response.status, 404, await response.clone().text());
-  assert.equal(response.headers.get("Retry-After"), null);
+  assert.equal(response.status, 429, await response.clone().text());
+  assert.ok(Number(response.headers.get("Retry-After")) > 0);
   assert.equal(calls, 0);
 });
+
+for (const strategy of ["priority", "round-robin", "reset-aware"]) {
+  test(`${strategy}: earlier expansion exclusions survive a later availability skip`, async () => {
+    const { response, calls, connectionIds } = await runCombo(
+      strategy,
+      [{ exhausted: true }, { isActive: false }, {}],
+      { available: false }
+    );
+    assert.equal(response.status, 503);
+    assert.equal(calls, 0);
+    const body = await response.json();
+    for (const id of connectionIds)
+      assert.ok(
+        body.error.message.includes(id.slice(0, 8)),
+        "all expansion and final-gate accounts must be listed"
+      );
+  });
+  test(`${strategy}: quota expansion preserves exhausted and disabled accounts with earliest reset`, async () => {
+    const now = Date.now();
+    const { response, calls, connectionIds } = await runCombo(strategy, [
+      { exhausted: true, resetAt: new Date(now + 600_000).toISOString() },
+      { exhausted: true, resetAt: new Date(now + 120_000).toISOString() },
+      { isActive: false },
+    ]);
+    assert.equal(response.status, 429, await response.clone().text());
+    assert.equal(calls, 0);
+    const retry = Number(response.headers.get("Retry-After"));
+    assert.ok(retry >= 110 && retry <= 120, `expected earliest quota reset, got ${retry}`);
+    const payload = await response.json();
+    assert.equal(payload.error.code, "ALL_TARGETS_SKIPPED");
+    assert.equal(payload.diagnostics.terminalReason, "all_targets_skipped");
+    for (const id of connectionIds) {
+      assert.ok(payload.error.message.includes(id.slice(0, 8)), "every scoped account is listed");
+      assert.ok(!JSON.stringify(payload).includes(id), "full connection ids stay private");
+    }
+    assert.match(payload.error.message, /quota:/);
+    assert.match(payload.error.message, /disabled/);
+    assert.doesNotMatch(JSON.stringify(payload), /key-[a-f0-9-]{36}/);
+  });
+}
+
+for (const strategy of ["priority", "round-robin"]) {
+  for (const terminal of [false, true]) {
+    test(`${strategy}: quota mixed with ${terminal ? "expired account" : "transport cooldown"} keeps its status`, async () => {
+      const { response, calls } = await runCombo(strategy, [
+        { exhausted: true },
+        {
+          rateLimitedUntil: new Date(Date.now() + 60_000).toISOString(),
+          ...(terminal ? { testStatus: "expired" } : {}),
+        },
+      ]);
+      assert.equal(response.status, terminal ? 404 : 503, await response.clone().text());
+      assert.equal(calls, 0);
+    });
+  }
+}
+
+for (const stepAllowlist of [false, true]) {
+  test(`quota expansion scopes diagnostics and resets to the ${stepAllowlist ? "step" : "API key"} allowlist`, async () => {
+    const now = Date.now();
+    const { response, connectionIds } = await runCombo(
+      "priority",
+      [
+        { exhausted: true, allowed: false, resetAt: new Date(now + 10_000).toISOString() },
+        { exhausted: true, resetAt: new Date(now + 120_000).toISOString() },
+        { isActive: false },
+        { isActive: false, allowed: false },
+      ],
+      { stepAllowlist }
+    );
+    assert.equal(response.status, 429, await response.clone().text());
+    const retry = Number(response.headers.get("Retry-After"));
+    assert.ok(retry >= 110 && retry <= 120);
+    const payload = await response.text();
+    for (const index of [1, 2]) assert.ok(payload.includes(connectionIds[index].slice(0, 8)));
+    for (const index of [0, 3]) assert.ok(!payload.includes(connectionIds[index].slice(0, 8)));
+  });
+}
 
 test("#17878 expansion retains the reason and remaining cooldown on the request", async () => {
   const provider = `issue-17878-${randomUUID()}`;

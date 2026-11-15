@@ -90,7 +90,12 @@ export type ModelAvailabilityResult =
   | boolean
   | "model_not_in_catalog"
   | "agent_guard_refused"
-  | { available: false; reason: "connection_cooldown"; retryAfterMs: number };
+  | {
+      available: false;
+      reason: "connection_cooldown" | "availability";
+      retryAfterMs?: number;
+      exclusions?: import("./quotaSkipDiagnostics.ts").QuotaSkipExclusion[];
+    };
 
 export type IsModelAvailable = (
   modelStr: string,

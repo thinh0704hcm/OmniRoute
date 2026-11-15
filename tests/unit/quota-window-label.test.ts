@@ -5,7 +5,14 @@ import {
   formatQuotaUsageReason,
   formatQuotaWindowLabel,
 } from "../../open-sse/services/quotaWindowLabel.ts";
-import { collectQuotaWindowExclusions } from "../../open-sse/services/combo/quotaSkipDiagnostics.ts";
+import {
+  collectQuotaWindowExclusions,
+  quotaSkipRetryAfter,
+} from "../../open-sse/services/combo/quotaSkipDiagnostics.ts";
+import {
+  CODEX_SPARK_QUOTA_SESSION,
+  CODEX_SPARK_QUOTA_WEEKLY,
+} from "../../open-sse/config/codexQuotaScopes.ts";
 import { __clearForTests, setQuotaCache } from "../../src/domain/quotaCache.ts";
 import { evaluateQuotaLimitPolicy } from "../../src/sse/services/auth.ts";
 import { buildCodexUsageQuotas } from "../../open-sse/services/codexUsageQuotas.ts";
@@ -98,4 +105,40 @@ test("collectQuotaWindowExclusions lists redacted-safe quota windows for 503 bod
   assert.match(rows[0].reason, /quota:Monthly \(30d\) 100%/);
   assert.match(rows[0].reason, /conn:abcd1234/);
   assert.equal(rows[0].reason.includes(connectionId), false);
+});
+
+test("Spark quota diagnostics and Retry-After ignore ordinary Codex windows", () => {
+  __clearForTests();
+  const now = Date.now();
+  const connectionId = "abcd1234-scoped-fixture";
+  const scopedReset = new Date(now + 7200000).toISOString();
+  setQuotaCache(connectionId, "codex", {
+    session: {
+      remainingPercentage: 100,
+      resetAt: new Date(now + 30000).toISOString(),
+      displayName: "Session",
+      windowSeconds: 18000,
+    },
+    weekly: { remainingPercentage: 100, resetAt: new Date(now + 86400000).toISOString() },
+    [CODEX_SPARK_QUOTA_SESSION]: {
+      remainingPercentage: 0,
+      resetAt: scopedReset,
+      displayName: "Spark Session",
+      windowSeconds: 18000,
+    },
+    [CODEX_SPARK_QUOTA_WEEKLY]: {
+      remainingPercentage: 0,
+      resetAt: new Date(now + 86400000).toISOString(),
+    },
+  });
+  const rows = collectQuotaWindowExclusions([
+    { provider: "codex", model: "gpt-5.3-codex-spark", connectionId },
+  ]);
+  assert.equal(rows.length, 2);
+  assert.equal(quotaSkipRetryAfter(rows, now), 7200);
+  assert.equal(
+    collectQuotaWindowExclusions([{ provider: "codex", model: "gpt-6.1-sol", connectionId }])
+      .length,
+    0
+  );
 });

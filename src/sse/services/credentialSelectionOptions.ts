@@ -32,6 +32,8 @@ export interface ModelAvailabilitySelectionHooks {
 
 export interface CredentialSelectionOptions {
   modelAvailability?: ModelAvailabilitySelectionHooks;
+  /** Request-local, redacted diagnostics; never receives credential values. */
+  onConnectionSkipped?: (connectionId: string, reason: string, resetAt?: string | null) => void;
   /** Provenance of the effective allowlist; does not alter authorization. */
   connectionRestrictionSources?: readonly ConnectionRestrictionSource[];
   /** Exclude credential-specific transports that cannot serve caller tools or image input. */

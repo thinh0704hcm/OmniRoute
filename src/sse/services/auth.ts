@@ -24,6 +24,7 @@ import { describeUpstreamFailure } from "@/shared/utils/upstreamError";
 import { isRequestScopedMisalignmentRefusal } from "@omniroute/open-sse/utils/providerSafety.ts";
 import { isMusePolicyRefusal } from "@omniroute/open-sse/services/musePolicyRefusal.ts";
 import { isAntigravityRequestRefusal } from "@omniroute/open-sse/services/antigravity429Guard.ts";
+import { collectQuotaWindowExclusions } from "@omniroute/open-sse/services/combo/quotaSkipDiagnostics.ts";
 import { buildAllExpiredCredentials } from "./authExpiredCredentials.ts";
 import { echoableModelLockStatus } from "./modelLockUpstreamStatus.ts";
 import {
@@ -1141,6 +1142,18 @@ export async function getProviderCredentials(
     );
     const connectionsRaw = connectionResults.filter(Array.isArray).flat();
 
+    if (options.onConnectionSkipped) {
+      for (const poolProvider of providersToSearch) {
+        const rows = await getCachedRawProviderConnections({ provider: poolProvider });
+        for (const row of rows) {
+          const connection = createLazyConnectionView(row as Record<string, unknown>);
+          if (allowedConnections?.length && !allowedConnections.includes(connection.id)) continue;
+          if (options.forcedConnectionId && options.forcedConnectionId !== connection.id) continue;
+          if (!connection.isActive) options.onConnectionSkipped(connection.id, "disabled");
+        }
+      }
+    }
+
     let connections = (Array.isArray(connectionsRaw) ? connectionsRaw : [])
       .map(createLazyConnectionView)
       .filter((conn) => conn.id.length > 0);
@@ -1561,6 +1574,63 @@ export async function getProviderCredentials(
     }
     connections.forEach((c) => {
       const status = connectionFilterStatus.get(c.id);
+      if (status && status !== "available") {
+        let reason =
+          status === "excluded"
+            ? "request-excluded"
+            : ["modelExcluded", "modelNotAdvertised", "codexPlanIneligible"].includes(status)
+              ? "model not supported"
+              : "cooldown";
+        let resetAt = c.rateLimitedUntil;
+        if (
+          ["rateLimited", "codexScopeLimited", "modelLocked"].includes(status) &&
+          options.onConnectionSkipped
+        ) {
+          if (provider === "codex") hydrateCodexQuotaCacheForRequest(c, requestedModel);
+          const policy = evaluateQuotaLimitPolicy(provider, c, requestedModel);
+          const windows = collectQuotaWindowExclusions([
+            {
+              provider,
+              connectionId: c.id,
+              modelStr: requestedModel ?? undefined,
+              providerSpecificData: c.providerSpecificData,
+            },
+          ]);
+          const lock = requestedModel ? getModelLockoutInfo(provider, c.id, requestedModel) : null;
+          const scopeUntil = provider === "codex" ? getCodexChildCooldown(c, requestedModel) : null;
+          const quotaSource =
+            provider === "codex" &&
+            requestedModel &&
+            ["quota_reset", "quota_preflight"].includes(
+              String(
+                (
+                  c.providerSpecificData.codexScopeRateLimitSource as
+                    Record<string, unknown> | undefined
+                )?.[getCodexModelScope(requestedModel)]
+              )
+            );
+          if (
+            policy.blocked ||
+            windows.length ||
+            lock?.reason === "quota_exhausted" ||
+            (status === "rateLimited" && c.lastErrorType === "quota_exhausted") ||
+            (scopeUntil && quotaSource)
+          ) {
+            reason = policy.blocked
+              ? `quota:${policy.reasons.join(", ")}`
+              : (windows[0]?.reason.replace(/ conn:.*$/, "") ??
+                "quota:exhausted (window/percent unavailable)");
+            resetAt =
+              policy.resetAt ??
+              getEarliestFutureDate(windows.map((row) => row.resetAt ?? null)) ??
+              scopeUntil ??
+              (lock?.reason === "quota_exhausted"
+                ? new Date(Date.now() + lock.remainingMs).toISOString()
+                : c.rateLimitedUntil);
+          }
+        }
+        options.onConnectionSkipped?.(c.id, reason, resetAt);
+      }
       const excluded = status === "excluded";
       const rateLimited = status === "rateLimited";
       const terminalStatus = status === "terminalStatus";
@@ -1803,6 +1873,11 @@ export async function getProviderCredentials(
           reasons: evaluation.reasons,
           resetAt: evaluation.resetAt,
         });
+        options.onConnectionSkipped?.(
+          connection.id,
+          `quota:${evaluation.reasons.join(", ")}`,
+          evaluation.resetAt
+        );
         return false;
       });
     } else if (availableConnections.length > 0) {
@@ -1880,6 +1955,25 @@ export async function getProviderCredentials(
         withQuota.push(c);
       } else {
         exhaustedQuota.push(c);
+        const windows = collectQuotaWindowExclusions([
+          {
+            provider,
+            model: requestedModel ?? undefined,
+            connectionId: c.id,
+            providerSpecificData: c.providerSpecificData,
+          },
+        ]);
+        options.onConnectionSkipped?.(
+          c.id,
+          windows.length
+            ? windows.map((row) => row.reason.replace(/ conn:.*$/, "")).join(", ")
+            : "quota:exhausted (window/percent unavailable)",
+          (resolveProviderId(provider) === "claude"
+            ? getClaudeQuotaPreflightResetAt(c.id, requestedModel, c.providerSpecificData)
+            : null) ||
+            getEarliestFutureDate(windows.map((row) => row.resetAt ?? null)) ||
+            getQuotaCache(c.id)?.nextResetAt
+        );
       }
     }
 
@@ -2527,11 +2621,20 @@ export async function getProviderCredentialsWithQuotaPreflight(
       preflight,
       requestedModel
     );
-    blockedByPreflight.push({
-      id: connectionId,
-      quotaPercent: preflight.quotaPercent,
-      resetAt: unavailableUntil,
-    });
+    if (preflight.reason !== "quota_unavailable") {
+      blockedByPreflight.push({
+        id: connectionId,
+        quotaPercent: preflight.quotaPercent,
+        resetAt: unavailableUntil,
+      });
+    }
+    options.onConnectionSkipped?.(
+      connectionId,
+      preflight.reason === "quota_unavailable"
+        ? "quota_unavailable"
+        : `quota:${preflight.windowName || "preflight"}${Number.isFinite(preflight.quotaPercent) ? ` ${Math.round(preflight.quotaPercent * 100)}%` : " exhausted"}`,
+      unavailableUntil
+    );
     excludedConnectionIds.add(connectionId);
     pendingCredentialSelection = await selectedCredentials.selectNextLeaseCandidate?.(connectionId);
 
@@ -2955,6 +3058,14 @@ export async function markAccountUnavailable(
     // "does not have permission to access this model"), which can be an ACCOUNT-scoped
     // entitlement gap (PRO vs free tier) rather than a provider-wide unsupported model — those
     // must keep rotating to other accounts normally.
+    if (
+      provider === "codex" &&
+      model &&
+      isModelScopedAccessDenial(provider, status, errorText, options.structuredError)
+    ) {
+      lockExactModel(provider, connectionId, model, "model_not_found", COOLDOWN_MS.notFound);
+      return { shouldFallback: true, cooldownMs: 0 };
+    }
     if (isProviderModelUnsupported400(status, errorText)) {
       lockCopilotModelNotSupported(provider, connectionId, model, errorText);
       log.info(

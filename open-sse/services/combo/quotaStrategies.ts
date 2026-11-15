@@ -36,6 +36,7 @@ import { getCircuitBreaker } from "../../../src/shared/utils/circuitBreaker";
 import { getCachedProviderPoolConnections } from "../providerConnectionPool.ts";
 import { MAX_RR_COUNTERS, rrCounters } from "./rrState.ts";
 import type { PreDispatchExclusion } from "./pinRecovery.ts";
+import { collectQuotaWindowExclusions } from "./quotaSkipDiagnostics.ts";
 import { parseModel } from "../model.ts";
 import type { ResolvedComboTarget, IsModelAvailable } from "./types.ts";
 import {
@@ -66,9 +67,7 @@ import {
   isQuotaRefusalMarked,
 } from "../../../src/domain/quotaCache.ts";
 
-export type SyncedAvailableModelEntry =
-  | string
-  | { id?: unknown; name?: unknown; model?: unknown };
+export type SyncedAvailableModelEntry = string | { id?: unknown; name?: unknown; model?: unknown };
 
 export type SyncedAvailableModelsReader = (
   providerId: string
@@ -229,21 +228,10 @@ async function getQuotaAwareConnectionsForTarget(
           try {
             const connections = await getCachedProviderPoolConnections({
               provider,
-              isActive: true,
             });
-            let activeConnections = Array.isArray(connections)
-              ? (connections as Array<Record<string, unknown>>).filter(
-                  (connection) =>
-                    connection.isActive !== false &&
-                    String(connection.testStatus || "")
-                      .trim()
-                      .toLowerCase() !== "banned"
-                )
+            return Array.isArray(connections)
+              ? (connections as Array<Record<string, unknown>>)
               : [];
-            if (provider === "antigravity" || provider === "agy") {
-              activeConnections = preferAntigravityConnectionsWithStoredProject(activeConnections);
-            }
-            return activeConnections;
           } catch (error) {
             log.warn?.("COMBO", "Reset-aware failed to load quota-aware connections.", {
               comboName,
@@ -343,6 +331,18 @@ export async function expandTargetsByQuotaAwareConnections(
   );
 
   for (const { target, connections } of targetsWithConnections) {
+    const provider = getResetAwareProvider(target);
+    const model = parseModel(target.modelStr).model || target.modelStr;
+    let activeConnections = connections.filter(
+      (connection) =>
+        connection.isActive !== false &&
+        String(connection.testStatus || "")
+          .trim()
+          .toLowerCase() !== "banned"
+    );
+    if (provider === "antigravity" || provider === "agy") {
+      activeConnections = preferAntigravityConnectionsWithStoredProject(activeConnections);
+    }
     for (const connection of connections) {
       if (typeof connection.id === "string") connectionById.set(connection.id, connection);
     }
@@ -353,8 +353,15 @@ export async function expandTargetsByQuotaAwareConnections(
       apiKeyAllowedConnectionIds
     );
     if (connectionIds.length === 0) {
-      const provider = getResetAwareProvider(target);
-      if (provider && getQuotaFetcher(provider)) continue;
+      if (provider && getQuotaFetcher(provider)) {
+        exclusions.push({
+          provider: target.provider,
+          model,
+          reason: "unavailable",
+          retryAfterMs: null,
+        });
+        continue;
+      }
       if (
         unrestrictedConnectionIds.length > 0 &&
         normalizeConnectionIds(apiKeyAllowedConnectionIds)
@@ -365,18 +372,40 @@ export async function expandTargetsByQuotaAwareConnections(
       continue;
     }
 
-    const poolIds = new Set(connections.map((connection) => connection.id));
+    const poolIds = new Set(activeConnections.map((connection) => connection.id));
+    const disabledIds = new Set(
+      connections
+        .filter((connection) => connection.isActive === false)
+        .map((connection) => connection.id)
+    );
     const syncedExcludedIds = await buildSyncedModelExclusionSet(
       target,
       connectionIds,
       poolIds,
       syncedModelsCache
     );
-
     for (const connectionId of connectionIds) {
-      const provider = getResetAwareProvider(target);
       const connection = connectionById.get(connectionId);
-      if (provider && getQuotaFetcher(provider) && !poolIds.has(connectionId)) continue;
+      if (disabledIds.has(connectionId)) {
+        exclusions.push({
+          provider: target.provider,
+          model,
+          reason: "disabled",
+          detail: `disabled conn:${connectionId.slice(0, 8)}`,
+          retryAfterMs: null,
+        });
+        continue;
+      }
+      if (provider && getQuotaFetcher(provider) && !poolIds.has(connectionId)) {
+        exclusions.push({
+          provider: target.provider,
+          model,
+          reason: "unavailable",
+          detail: `unavailable conn:${connectionId.slice(0, 8)}`,
+          retryAfterMs: null,
+        });
+        continue;
+      }
       if (syncedExcludedIds?.has(connectionId)) continue;
       const quotaExhausted = Boolean(
         provider &&
@@ -387,38 +416,62 @@ export async function expandTargetsByQuotaAwareConnections(
           connection?.providerSpecificData
         )
       );
-      if (
+      const cooling = Boolean(
         connection &&
         typeof connection.rateLimitedUntil === "string" &&
         isAccountUnavailable(connection.rateLimitedUntil)
+      );
+      if (
+        cooling &&
+        ["banned", "deactivated", "expired", "credits_exhausted"].includes(
+          String(connection?.testStatus || "")
+            .trim()
+            .toLowerCase()
+        )
       ) {
-        const status = String(connection.testStatus || "")
-          .trim()
-          .toLowerCase();
-        // Terminal or exhausted accounts do not recover merely because this
-        // timer expires. ACL and pool membership were already checked above.
-        if (
-          !quotaExhausted &&
-          !["banned", "deactivated", "expired", "credits_exhausted"].includes(status)
-        ) {
+        exclusions.push({
+          provider: target.provider,
+          model,
+          reason: "unavailable",
+          detail: `unavailable conn:${connectionId.slice(0, 8)}`,
+          retryAfterMs: null,
+        });
+        continue;
+      }
+      if (quotaExhausted && (!opts?.skipExhaustionFilter || cooling)) {
+        const quotaTarget = {
+          ...target,
+          connectionId,
+          providerSpecificData: connection?.providerSpecificData,
+        };
+        const windows = collectQuotaWindowExclusions([quotaTarget]);
+        for (const row of windows.length
+          ? windows
+          : [{ reason: `quota:exhausted conn:${connectionId.slice(0, 8)}`, resetAt: null }]) {
           exclusions.push({
             provider: target.provider,
-            model: parseModel(target.modelStr).model || target.modelStr,
-            reason: "connection_cooldown",
-            // Use the same ISO/numeric-epoch normalization as the cooldown gate,
-            // and bound persisted timestamps like parsed upstream retry hints.
-            retryAfterMs: Math.max(
-              1,
-              Math.min(
-                cooldownUntilMs(connection.rateLimitedUntil) - Date.now(),
-                24 * 60 * 60 * 1000
-              )
-            ),
+            model,
+            reason: "quota_exhausted",
+            detail: row.reason,
+            resetAt: row.resetAt,
+            retryAfterMs: null,
           });
         }
         continue;
       }
-      if (!opts?.skipExhaustionFilter && quotaExhausted) {
+      if (cooling && connection && typeof connection.rateLimitedUntil === "string") {
+        exclusions.push({
+          provider: target.provider,
+          model: parseModel(target.modelStr).model || target.modelStr,
+          reason: "connection_cooldown",
+          detail: `cooldown conn:${connectionId.slice(0, 8)}`,
+          // Use the same ISO/numeric-epoch normalization as the cooldown gate,
+          // and bound persisted timestamps like parsed upstream retry hints.
+          retryAfterMs: Math.max(
+            1,
+            Math.min(cooldownUntilMs(connection.rateLimitedUntil) - Date.now(), 24 * 60 * 60 * 1000)
+          ),
+        });
         continue;
       }
       expandedTargets.push({

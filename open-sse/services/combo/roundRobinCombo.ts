@@ -19,11 +19,12 @@ import {
 import {
   buildRecoveryHint,
   buildAllTargetsCoolingDownResponse,
+  buildAllTargetsSkippedResponse,
   type PreDispatchExclusion,
 } from "./pinRecovery.ts";
 import { buildContextBudgetResponse } from "./budgetExhaustion.ts";
 import { formatExhaustedConnectionKey } from "./comboDiagFormat.ts";
-import { collectQuotaWindowExclusions, formatQuotaSkipMessage } from "./quotaSkipDiagnostics.ts";
+import { collectSkippedAccounts, type QuotaSkipExclusion } from "./quotaSkipDiagnostics.ts";
 import { recordComboRequest, recordPersistedSkipBypass } from "../comboMetrics.ts";
 import {
   expandComboSystemPromptIfPresent,
@@ -455,6 +456,7 @@ export async function handleRoundRobinCombo({
       targetCount: filteredTargets.length,
     });
   }
+  const skippedAccounts = new Map<string, QuotaSkipExclusion[]>();
   const scheduledTarget = initialTargets[startIndex % initialTargets.length];
   let rrStartIndex = scheduledTarget
     ? findSameStepIndex(filteredTargets, scheduledTarget)
@@ -654,6 +656,9 @@ export async function handleRoundRobinCombo({
       if (isModelAvailable) {
         const available = await isModelAvailable(modelStr, targetForAttempt);
         if (available !== true) {
+          if (typeof available === "object" && available.exclusions?.length) {
+            skippedAccounts.set(target.executionKey, available.exclusions);
+          }
           log.debug?.(
             "COMBO-RR",
             `Skipping ${modelStr} — no credentials available or model excluded`
@@ -1487,22 +1492,13 @@ export async function handleRoundRobinCombo({
 
   if (!lastStatus) {
     if (recordedAttempts === 0) {
-      const quotaExcluded = collectQuotaWindowExclusions(filteredTargets);
-      const quotaSkip = formatQuotaSkipMessage(quotaExcluded);
-      return errorResponseWithComboDiagnostics(
-        503,
-        quotaSkip
-          ? `Service temporarily unavailable: all targets were skipped by pre-dispatch filters (${quotaSkip})`
-          : "Service temporarily unavailable: all targets were skipped by pre-dispatch filters",
-        {
-          poolSize: filteredTargets.length,
-          attempted: 0,
-          excluded: quotaExcluded,
-          attemptOrder: [],
-          terminalReason: "all_targets_skipped",
-        },
-        { code: "ALL_TARGETS_SKIPPED", type: "service_unavailable" }
+      const quotaExcluded = collectSkippedAccounts(
+        filteredTargets,
+        skippedAccounts,
+        "",
+        expansionExclusions
       );
+      return buildAllTargetsSkippedResponse(quotaExcluded, filteredTargets.length);
     }
     return new Response(
       JSON.stringify({

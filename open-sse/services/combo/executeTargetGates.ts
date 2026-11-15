@@ -307,6 +307,15 @@ export async function evaluateExecuteTargetGates(opts: {
       modelStr
     );
     if (quotaCutoff.blocked) {
+      state.skippedAccounts ??= new Map();
+      state.skippedAccounts.set(target.executionKey, [
+        {
+          provider,
+          model: modelStr,
+          reason: `${quotaCutoff.reason === "quota_unavailable" ? "" : "quota:"}${quotaCutoff.detail ?? quotaCutoff.reason} conn:${target.connectionId.slice(0, 8)}`,
+          resetAt: quotaCutoff.resetAt,
+        },
+      ]);
       deps.log.info(
         "COMBO",
         `Skipping ${modelStr} — quota exhaustion cutoff (${quotaCutoff.reason || "quota_exhausted"})`
@@ -324,10 +333,10 @@ export async function evaluateExecuteTargetGates(opts: {
         step: target.executionKey,
         target: modelStr,
         decision: "skipped_before_dispatch",
-        reason: "quota_cutoff",
+        reason: quotaCutoff.reason === "quota_unavailable" ? "availability" : "quota_cutoff",
       });
       bumpFallback();
-      state.observeFailure(true, target.executionKey);
+      state.observeFailure(quotaCutoff.reason !== "quota_unavailable", target.executionKey);
       if (protectedPriorityTarget) {
         const protectedTargetTrust = state.targetFailureTrust.get(target.executionKey);
         if (!protectedTargetTrust?.allObservedFailuresQuota) {
@@ -376,6 +385,10 @@ export async function evaluateExecuteTargetGates(opts: {
       return skipAgentGuardRefusal(deps, target, bumpFallback);
     const skipReason = modelAvailabilitySkipReason(available);
     if (skipReason) {
+      if (typeof available === "object" && available.exclusions?.length) {
+        state.skippedAccounts ??= new Map();
+        state.skippedAccounts.set(target.executionKey, available.exclusions);
+      }
       recordSkippedConnectionCooldown(state, available);
       deps.log.debug?.(
         "COMBO",

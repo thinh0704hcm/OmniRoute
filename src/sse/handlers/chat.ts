@@ -179,6 +179,11 @@ import {
   markAmbiguousCustomNodeFailure,
 } from "./chat/customNodeReplayPolicy.ts";
 import { resolveProviderId } from "@/shared/constants/providers";
+import { isProviderSafetyStopsEnabled } from "@omniroute/open-sse/utils/providerSafety.ts";
+import {
+  getRequestProviderSafetyExclusions,
+  isChatProviderSafetyRefusal,
+} from "./chat/providerSafetyExclusions.ts";
 import {
   extractReasoningIntent,
   type ExtractedReasoningIntent,
@@ -1234,6 +1239,14 @@ async function handleAdmittedChat(
         return false;
       }
 
+      const skippedAccounts = new Map<
+        string,
+        { provider: string; model: string; reason: string; resetAt?: string | null }
+      >();
+      const safetyExcluded = getRequestProviderSafetyExclusions(
+        request,
+        resolveProviderId(provider)
+      );
       const creds = await getProviderCredentialsWithQuotaPreflight(
         provider,
         null,
@@ -1242,7 +1255,24 @@ async function handleAdmittedChat(
         {
           ...availabilityForTarget(modelString),
           connectionRestrictionSources: restrictions.sources,
+          onConnectionSkipped: (connectionId, reason, resetAt) => {
+            if (safetyExcluded.has(connectionId)) reason = "safety-excluded";
+            const previous = skippedAccounts.get(connectionId);
+            if (
+              (previous?.reason.startsWith("quota:") ||
+                previous?.reason.startsWith("quota_unavailable")) &&
+              ["request-excluded", "cooldown"].includes(reason)
+            )
+              return;
+            skippedAccounts.set(connectionId, {
+              provider,
+              model: modelString,
+              reason: `${reason} conn:${connectionId.slice(0, 8)}`,
+              resetAt,
+            });
+          },
           requireToolCalling: requiresQoderHttpTransport(body),
+          excludeConnectionIds: [...safetyExcluded.keys()],
           sessionKey: sessionAffinityKey,
           preferredConnectionIds: apiKeyInfo?.preferredConnections ?? null,
           ...(target?.allowRateLimitedConnection ? { allowRateLimitedConnections: true } : {}),
@@ -1252,7 +1282,15 @@ async function handleAdmittedChat(
         }
       );
       const availability = getComboCredentialAvailability(creds);
-      if (availability !== true) return availability;
+      if (availability !== true) {
+        return {
+          available: false as const,
+          reason:
+            typeof availability === "object" ? availability.reason : ("availability" as const),
+          ...(typeof availability === "object" ? { retryAfterMs: availability.retryAfterMs } : {}),
+          exclusions: [...skippedAccounts.values()],
+        };
+      }
 
       // OAuth selection must happen atomically with occupancy reservation in the
       // actual dispatch. Availability preflight may finish well before a combo
@@ -1995,6 +2033,7 @@ async function handleSingleModelChat(
   const occupancySessionKey =
     runtimeOptions.sessionAffinityKey ?? runtimeOptions.sessionId ?? `request:${randomUUID()}`;
   let initialPreselectedCredentials = runtimeOptions.preselectedCredentials;
+  const safetyRefusals = getRequestProviderSafetyExclusions(request, resolveProviderId(provider));
   // ANTIGRAVITY_ACCOUNT_LEASE_ENABLED (#10011 re-land): off ⇒ every `agy.*` branch is inert
   // and selection/dispatch behave exactly as before. `attempted` survives a loop restart.
   const agy = agyLease.startAntigravityLeaseRequest(provider, runtimeOptions.correlationId);
@@ -2012,7 +2051,10 @@ async function handleSingleModelChat(
   if (museOwner instanceof Response) return museOwner;
 
   requestAttemptLoop: while (true) {
-    const excludedConnectionIds = new Set<string>(agy.on ? agy.attempted : []);
+    const excludedConnectionIds = new Set<string>([
+      ...(agy.on ? agy.attempted : []),
+      ...safetyRefusals.keys(),
+    ]);
     let lastError = requestRetryLastError;
     let lastStatus = requestRetryLastStatus;
     let lastCooldownMs = requestRetryLastCooldownMs;
@@ -2023,6 +2065,10 @@ async function handleSingleModelChat(
     // fail closed so any flag-resolution error keeps the release retry behavior.
     const emptyStreamSiblingRecovery = readEmptyStreamSiblingRecoveryFlag();
     while (true) {
+      const pinnedSafetyRefusal = safetyRefusals.get(forcedConnectionId);
+      if (pinnedSafetyRefusal) {
+        return withRoutingTelemetry(pinnedSafetyRefusal.clone(), forcedConnectionId);
+      }
       const emptyTurnExcluded = getChatCredentialExclusions(excludedConnectionIds, {
         provider,
         canUseSibling: !hasForcedConnection && !museOwner && !runtimeOptions.managedLease,
@@ -2115,6 +2161,10 @@ async function handleSingleModelChat(
       ) {
         if (preferredTimeoutOriginal) return preferredTimeoutOriginal;
         if (earlyEofOriginal) return withRoutingTelemetry(earlyEofOriginal, null);
+        const lastSafetyRefusal = Array.from(safetyRefusals.entries()).at(-1);
+        if (lastSafetyRefusal) {
+          return withRoutingTelemetry(lastSafetyRefusal[1].clone(), lastSafetyRefusal[0]);
+        }
         if (!credentials?.allRateLimited && agy.earliestRetryHintAtMs !== null)
           return agyLease.buildAntigravityPoolBusyResponse(agy.earliestRetryHintAtMs);
         if (credentials?.allRateLimited) {
@@ -2508,7 +2558,9 @@ async function handleSingleModelChat(
             beforeUpstreamAttempt:
               museOwner && muse.museBeforeUpstreamAttempt(museOwner, credentials),
             forcedConnectionId: hasForcedConnection ? forcedConnectionId : null, // #14116
-            allowedConnections: effectiveAllowedConnections,
+            // After a refusal, only the outer loop can rotate with the request's exclusions.
+            allowedConnections:
+              safetyRefusals.size > 0 ? [credentials.connectionId] : effectiveAllowedConnections,
           },
           runtimeOptions
         );
@@ -2621,6 +2673,22 @@ async function handleSingleModelChat(
         return withSelectedConnectionHeader(result.response, credentials.connectionId);
       }
 
+      // A safety refusal excludes only this request, including later combo retries.
+      if (await isChatProviderSafetyRefusal(result)) {
+        safetyRefusals.set(credentials.connectionId, result.response.clone());
+        if (
+          isProviderSafetyStopsEnabled() ||
+          hasForcedConnection ||
+          museOwner ||
+          runtimeOptions.managedLease ||
+          requestSignal?.aborted
+        ) {
+          return withRoutingTelemetry(result.response, credentials.connectionId);
+        }
+        noteAccountFallback("safety_refusal", credentials.connectionId);
+        excludedConnectionIds.add(credentials.connectionId);
+        continue;
+      }
       // A trusted caller's deadline must not cool a shared connection.
       // A shorter *preferred* deadline may perform one in-request sibling hop,
       // without recording a connection failure or evicting session affinity.

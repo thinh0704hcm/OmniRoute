@@ -29,6 +29,21 @@ export function isModelScopedAccessDenial(
   structuredError?: StructuredUpstreamError,
   upstreamErrorBody?: unknown
 ): boolean {
+  if (provider === "codex" && status === 400) {
+    const body =
+      errorText && typeof errorText === "object"
+        ? (errorText as { detail?: unknown; error?: { code?: unknown; message?: unknown } })
+        : null;
+    const code = structuredError?.code ?? body?.error?.code;
+    const message = body?.detail ?? structuredError?.message ?? body?.error?.message ?? errorText;
+    return (
+      code === "model_not_found" &&
+      typeof message === "string" &&
+      /^The '[^'\r\n]{1,128}' model is not supported when using Codex with a ChatGPT account\.$/.test(
+        message
+      )
+    );
+  }
   if (getM365FailureScope(provider, status, errorText, structuredError) === "model") return true;
   if (isKiloPaidModelAuthRequired(provider, status, errorText, structuredError, upstreamErrorBody))
     return true;

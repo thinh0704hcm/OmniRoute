@@ -43,6 +43,7 @@ export function buildComboDiag(
     excluded: [
       ...[...state.exhaustedProviders].map((p) => ({ provider: p, reason: "exhausted" })),
       ...[...state.exhaustedConnections].map((c) => formatExhaustedConnectionKey(String(c))),
+      ...[...(state.skippedAccounts?.values() ?? [])].flat(),
       ...(terminalReason === "all_targets_skipped"
         ? collectQuotaWindowExclusions(state.orderedTargets)
         : []),

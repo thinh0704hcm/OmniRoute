@@ -11,6 +11,7 @@ export function recordSkippedConnectionCooldown(
 ): void {
   if (typeof availability !== "object" || availability?.reason !== "connection_cooldown") return;
   const delay = availability.retryAfterMs;
+  if (typeof delay !== "number") return;
   const until = now + delay;
   if (!Number.isFinite(delay) || delay <= 0 || !Number.isFinite(until)) return;
   const previous = state.skippedConnectionCooldownUntil ?? 0;

@@ -223,6 +223,15 @@ for (const { strategy, expansion } of variants) {
         assert.equal(response.status, 200);
         assert.equal(calls.length, 1);
         if (scenario === "one-healthy") assert.equal(calls[0], ids[1]);
+      } else if (scenario === "exhausted") {
+        assert.equal(response.status, 429);
+        assert.equal(calls.length, 0);
+        assert.equal(response.headers.get("Retry-After"), "300");
+        assert.ok(
+          body.diagnostics.excluded.some((entry: { reason: string }) =>
+            entry.reason.startsWith("quota:")
+          )
+        );
       } else {
         assert.ok(response.status >= 400);
         if (scenario === "empty") {

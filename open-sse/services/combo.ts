@@ -1367,6 +1367,7 @@ async function handleComboChatInner({
   };
 
   const deps: AttemptLoopDeps = {
+    expansionExclusions: targetResolution.expansionExclusions,
     strategy,
     combo,
     config: config as AttemptLoopDeps["config"],

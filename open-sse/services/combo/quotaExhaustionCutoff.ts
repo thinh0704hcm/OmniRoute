@@ -114,7 +114,7 @@ export async function resolveQuotaExhaustionCutoffForTarget(
   comboName: string,
   log: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void },
   requestedModel?: string | null
-): Promise<{ blocked: boolean; reason?: string }> {
+): Promise<{ blocked: boolean; reason?: string; detail?: string; resetAt?: string | null }> {
   const quotaCutoffEnabled =
     (resilienceSettings ?? resolveResilienceSettings(null))?.quotaPreflight?.enabled === true;
   if (!quotaCutoffEnabled || !provider || !connectionId) return { blocked: false };
@@ -150,7 +150,15 @@ export async function resolveQuotaExhaustionCutoffForTarget(
       }
     );
     if (!cutoffDecision.proceed) {
-      return { blocked: true, reason: cutoffDecision.reason || "quota_exhausted" };
+      return {
+        blocked: true,
+        reason: cutoffDecision.reason || "quota_exhausted",
+        detail:
+          cutoffDecision.reason === "quota_unavailable"
+            ? "quota_unavailable"
+            : `${cutoffDecision.windowName || "quota"}${typeof cutoffDecision.quotaPercent === "number" && Number.isFinite(cutoffDecision.quotaPercent) ? ` ${Math.round(cutoffDecision.quotaPercent * 100)}%` : " exhausted"}`,
+        resetAt: cutoffDecision.resetAt,
+      };
     }
   } catch {
     // Fail-open: never block routing because the preflight fetch itself errored.

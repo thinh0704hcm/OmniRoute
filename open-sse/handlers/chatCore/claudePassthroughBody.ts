@@ -28,7 +28,7 @@ import {
 import { FORMATS } from "../../translator/formats.ts";
 import type { ConnectionCacheOverride } from "../../utils/cacheControlPolicy.ts";
 import { sanitizeAnthropicPassthroughHistory } from "./anthropicPassthroughHistory.ts";
-import { normalizeAdvisorToolModels } from "./claudeAdvisorTool.ts";
+import { isNativeAdvisorProvider, normalizeAdvisorToolModels } from "./claudeAdvisorTool.ts";
 import {
   extractSystemRoleMessages,
   hoistLeadingTextSystemMessages,
@@ -142,7 +142,7 @@ export function buildClaudePassthroughBody({
 
     stripClaudeRejectedTopLevelFields(translatedBody, clientHeaders);
   }
-  if (provider === "claude" || provider === "anthropic") {
+  if (isNativeAdvisorProvider(provider)) {
     // Claude Code names the advisor tool's model with the OmniRoute alias (claude-opus-5.5).
     normalizeAdvisorToolModels(translatedBody);
   }

@@ -2,6 +2,7 @@ import type {
   HttpAttemptSelection,
   HttpAttemptRejectionSlot,
 } from "../utils/providerHttpAttempts.ts";
+import { isProviderSafetyRefusalBody } from "../utils/providerSafety.ts";
 import { finalizeTranslatedRequest } from "./chatCore/translatedRequestFinalize.ts";
 import { isPassiveCodex, adoptPassiveCodex } from "../services/tokenRefresh/passiveCodex.ts";
 import { isAntigravityRequestRefusal } from "../services/antigravity429Guard.ts";
@@ -65,7 +66,10 @@ import {
 } from "../config/codexIdentity.ts";
 import { trackRequestDevice } from "./chatCore/deviceTracking.ts";
 import { getCombosCached } from "./chatCore/comboContextCache.ts";
-import { isNativeAdvisorProvider } from "./chatCore/claudeAdvisorTool.ts";
+import {
+  isNativeAdvisorProvider,
+  resolveNativeAdvisorToolModels,
+} from "./chatCore/claudeAdvisorTool.ts";
 import { resolveConnectionUpstreamOverrides } from "./chatCore/connectionUpstreamOverrides.ts";
 import {
   buildRegisteredProviderRequest,
@@ -298,6 +302,7 @@ import {
 } from "./chatCore/serviceTier.ts";
 import type { ModelServiceTierSelection } from "../utils/modelServiceTier.ts";
 import { isCompactResponsesEndpoint } from "../executors/codex.ts";
+import { isModelScopedAccessDenial } from "../services/accountFallback/modelScopedAccessDenial.ts";
 import { extractUsageFromResponse } from "./usageExtractor.ts";
 import {
   updateFromHeaders,
@@ -308,6 +313,7 @@ import { markBlocked as markAccountSemaphoreBlocked } from "../services/accountS
 import {
   getCanonicalLockProvider,
   lockModel,
+  lockExactModel,
   lockModelIfPerModelQuota,
   recordCoreOwnedAntigravityQuotaState,
   shouldDeferAntigravityQuotaStateToCaller,
@@ -949,6 +955,9 @@ async function handleChatCoreInner({
   const interceptSearchOverride = resolveInterceptSearch(provider, effectiveModel);
 
   let advisorModel: string | null = null;
+  if (sourceFormat === FORMATS.CLAUDE && isNativeAdvisorProvider(provider)) {
+    body = await resolveNativeAdvisorToolModels(body, provider, log);
+  }
   if (
     sourceFormat === FORMATS.CLAUDE &&
     !isNativeAdvisorProvider(provider) &&
@@ -3114,6 +3123,8 @@ async function handleChatCoreInner({
   }) => {
     const code = (upstreamErrorBody as { error?: { code?: unknown } } | null)?.error?.code;
     if (isAntigravityRequestRefusal(provider, statusCode, code)) return;
+    // Keep the structured refusal out of account health before message projection loses its code.
+    if (isProviderSafetyRefusalBody(statusCode, upstreamErrorBody)) return;
 
     let errorType = classifyProviderError(statusCode, message, provider, upstreamErrorBody);
     if (statusCode === 429 && isModelScope()) {
@@ -3432,7 +3443,9 @@ async function handleChatCoreInner({
               "../services/copilotModelRejections.ts"
             );
             if (!learnCopilotModelRejection(statusCode, provider, errorConnectionId, modelToLock, upstreamErrorBody)) {
-              lockModel(provider, errorConnectionId, modelToLock, "model_not_found", notFoundCooldownMs);
+              const lock = provider === "codex" && isModelScopedAccessDenial(provider, statusCode, upstreamErrorBody)
+                ? lockExactModel : lockModel;
+              lock(provider, errorConnectionId, modelToLock, "model_not_found", notFoundCooldownMs);
               console.warn(
                 `[provider] Node ${errorConnectionId} model not found (${statusCode}) for ${modelToLock} - locking model for ${Math.ceil(notFoundCooldownMs / 1000)}s (connection stays active)`
               );

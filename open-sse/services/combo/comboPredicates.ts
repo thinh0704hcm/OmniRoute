@@ -32,6 +32,7 @@ import {
   cooldownUntilMs,
 } from "../accountFallback.ts";
 import { isModelNotFound404 } from "../accountFallback/perModelFailureScope.ts";
+import { isModelScopedAccessDenial } from "../accountFallback/modelScopedAccessDenial.ts";
 import { isRequestScoped400 } from "../accountFallback/requestScoped400.ts";
 import { isAssistantPrefillUnsupported400 } from "../assistantPrefillError.ts";
 import { isResourceNotFoundResponse } from "../errorClassifier.ts";
@@ -633,6 +634,14 @@ export function shouldSkipConnDisable(
       errorText = errObj.error;
     }
   }
+  // This ChatGPT entitlement verdict can differ between sibling Codex accounts.
+  if (
+    provider === "codex" &&
+    isModelScopedAccessDenial(provider, result.status, errorText, {
+      code: result.errorCode,
+    })
+  )
+    return false;
   const isReqScoped400 =
     isRequestScoped400(result.status, errorText) ||
     isProviderModelUnsupported400(result.status, errorText) ||

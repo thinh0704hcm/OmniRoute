@@ -30,7 +30,11 @@ import {
   formatPreDispatchExclusions,
   resolveAllFailedTerminalReason,
 } from "./pinRecovery.ts";
-import { collectQuotaWindowExclusions, formatQuotaSkipMessage } from "./quotaSkipDiagnostics.ts";
+import {
+  collectSkippedAccounts,
+  formatQuotaSkipMessage,
+  quotaSkipRetryAfter,
+} from "./quotaSkipDiagnostics.ts";
 import { recordComboRequest } from "../comboMetrics.ts";
 import { notifyWebhookEvent } from "../../../src/lib/webhookDispatcher.ts";
 import { parseModel } from "../model.ts";
@@ -268,6 +272,7 @@ export async function dispatchWithCooldownRetry(opts: {
       state.skippedForCircuitOpen = false;
       state.earliestCircuitOpenRetryMs = 0;
       state.skippedConnectionCooldownUntil = undefined;
+      state.skippedAccounts = new Map();
       if (setTry > 0) {
         deps.log.info(
           "COMBO",
@@ -788,9 +793,14 @@ export async function dispatchWithCooldownRetry(opts: {
             );
             return circuitOpenResponse;
           }
-          const quotaSkip = formatQuotaSkipMessage(
-            collectQuotaWindowExclusions(state.orderedTargets)
+          const skippedAccounts = collectSkippedAccounts(
+            state.orderedTargets,
+            state.skippedAccounts,
+            deps.traceInvocationId,
+            deps.expansionExclusions
           );
+          const quotaSkip = formatQuotaSkipMessage(skippedAccounts);
+          const quotaRetryAfter = quotaSkipRetryAfter(skippedAccounts);
           // #16319: the connection-level scan misses model-scoped cooldowns —
           // fold the earliest transient model-lock expiry into the same hint.
           const skippedRateLimitedUntil = earliestIsoInstant(
@@ -802,7 +812,7 @@ export async function dispatchWithCooldownRetry(opts: {
             : "";
           return withQuotaExhaustionClassification(
             errorResponseWithComboDiagnostics(
-              skippedRateLimitedUntil ? 429 : 503,
+              quotaRetryAfter !== null || skippedRateLimitedUntil ? 429 : 503,
               [
                 quotaSkip
                   ? `Service temporarily unavailable: all targets were skipped by pre-dispatch filters (${quotaSkip})`
@@ -811,11 +821,17 @@ export async function dispatchWithCooldownRetry(opts: {
               ]
                 .filter(Boolean)
                 .join(" "),
-              buildComboDiag(state, deps.traceInvocationId, "all_targets_skipped"),
+              {
+                ...buildComboDiag(state, deps.traceInvocationId, "all_targets_skipped"),
+                excluded: skippedAccounts,
+              },
               {
                 code: "ALL_TARGETS_SKIPPED",
-                type: skippedRateLimitedUntil ? "rate_limit_error" : "service_unavailable",
-                retryAfter: skippedRateLimitedUntil,
+                type:
+                  quotaRetryAfter !== null || skippedRateLimitedUntil
+                    ? "rate_limit_error"
+                    : "service_unavailable",
+                retryAfter: quotaRetryAfter ?? skippedRateLimitedUntil,
               }
             ),
             state.observedFailure ? state.allObservedFailuresQuota : null

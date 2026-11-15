@@ -40,6 +40,7 @@ export type AttemptLoopState = {
   earliestRetryAfter: ComboRetryAfter | null;
   /** Deadline from a target skipped by the credential availability gate. */
   skippedConnectionCooldownUntil?: number;
+  skippedAccounts?: Map<string, import("./quotaSkipDiagnostics.ts").QuotaSkipExclusion[]>;
   comboExpired: boolean;
   exhaustedProviders: Set<string>;
   exhaustedConnections: Set<string>;
@@ -77,6 +78,7 @@ export type AttemptLoopState = {
 };
 
 export type AttemptLoopDeps = {
+  expansionExclusions?: import("./pinRecovery.ts").PreDispatchExclusion[];
   strategy: string;
   combo: ComboLike;
   config: Record<string, unknown> & {

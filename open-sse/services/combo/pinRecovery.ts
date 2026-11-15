@@ -3,6 +3,11 @@ import {
   type ComboDiagnostics,
   type ComboRecoveryHint,
 } from "../../utils/error.ts";
+import {
+  formatQuotaSkipMessage,
+  quotaSkipRetryAfter,
+  type QuotaSkipExclusion,
+} from "./quotaSkipDiagnostics.ts";
 
 // Terminal reasons whose hint carries no runtime value. Kept out of the switch in
 // buildRecoveryHint so each new reason does not grow that function.
@@ -191,6 +196,8 @@ export type PreDispatchExclusionReason =
   | "connection_cooldown"
   | "model_lockout"
   | "free_tier_drained"
+  | "quota_exhausted"
+  | "disabled"
   | "unavailable"
   | "quota_cutoff"
   | "context_window"
@@ -206,6 +213,9 @@ export interface PreDispatchExclusion {
   reason: PreDispatchExclusionReason;
   /** Remaining exclusion time when the gate knows it (resilience gates), else null. */
   retryAfterMs: number | null;
+  /** Account skip text contains only quota labels and an eight-character id prefix. */
+  detail?: string;
+  resetAt?: string | null;
 }
 
 /**
@@ -233,6 +243,33 @@ export function formatPreDispatchExclusions(exclusions: readonly PreDispatchExcl
     .join(", ");
 }
 
+/** Preserve quota backoff and account diagnostics when no target could dispatch. */
+export function buildAllTargetsSkippedResponse(
+  exclusions: QuotaSkipExclusion[],
+  poolSize = exclusions.length
+): Response {
+  const detail = formatQuotaSkipMessage(exclusions);
+  const retryAfter = quotaSkipRetryAfter(exclusions);
+  return errorResponseWithComboDiagnostics(
+    retryAfter !== null ? 429 : 503,
+    detail
+      ? `Service temporarily unavailable: all targets were skipped by pre-dispatch filters (${detail})`
+      : "Service temporarily unavailable: all targets were skipped by pre-dispatch filters",
+    {
+      poolSize,
+      attempted: 0,
+      excluded: exclusions,
+      attemptOrder: [],
+      terminalReason: "all_targets_skipped",
+    },
+    {
+      code: "ALL_TARGETS_SKIPPED",
+      type: retryAfter !== null ? "rate_limit_error" : "service_unavailable",
+      retryAfter,
+    }
+  );
+}
+
 /**
  * The weighted strategy filters targets before dispatch (breaker, provider
  * cooldown, model lockout, availability probe). When that leaves nothing, the
@@ -242,11 +279,22 @@ export function formatPreDispatchExclusions(exclusions: readonly PreDispatchExcl
  * not exist". When at least one target was excluded by a resilience timer this
  * builds the 503 the in-loop skip path already uses, with `Retry-After` set to
  * the earliest exclusion to lapse and every excluded target in the diagnostics.
- * Returns null when no resilience gate was involved (caller keeps its 404).
+ * Quota-only pools (ignoring disabled accounts) instead return a bounded 429.
+ * Returns null when neither quota exhaustion nor a resilience timer explains the pool.
  */
 export function buildAllTargetsCoolingDownResponse(
   exclusions: readonly PreDispatchExclusion[]
 ): Response | null {
+  const executable = exclusions.filter((entry) => entry.reason !== "disabled");
+  if (executable.length > 0 && executable.every((entry) => entry.reason === "quota_exhausted")) {
+    const excluded = exclusions.map(({ provider, model, reason, detail, resetAt }) => ({
+      provider,
+      model,
+      reason: detail ?? (reason === "quota_exhausted" ? "quota:exhausted" : reason),
+      resetAt,
+    }));
+    return buildAllTargetsSkippedResponse(excluded, exclusions.length);
+  }
   const cooling = exclusions.filter((e) => TEMPORARY_EXCLUSION_REASONS.has(e.reason));
   if (cooling.length === 0) return null;
   const known = cooling
