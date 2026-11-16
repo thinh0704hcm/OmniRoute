@@ -375,3 +375,24 @@ test("Claude 5.5 recovery omits thinking-only turns without leaving empty conten
     body.messages[2],
   ]);
 });
+
+test("Claude 5.5 recovery forgets rejected cached thinking in the active cycle", async () => {
+  const store = await import("../../open-sse/services/claudeThinkingStore.ts");
+  const body = { ...makeHistory(), model: "claude-sonnet-5-5" };
+  const binding = { provider: "claude", model: body.model, connectionId: "signature-test" };
+  store.clearClaudeThinkingStore();
+  try {
+    assert.equal(
+      store.storeClaudeThinkingBlocks({ ...binding, content: body.messages[3].content }),
+      true
+    );
+    assert.notEqual(
+      store.restoreClaudeThinkingBlocks({ ...binding, toolUseIds: ["toolu_1"] }),
+      null
+    );
+    stripHistoricalThinkingForSignatureRecovery(body);
+    assert.equal(store.restoreClaudeThinkingBlocks({ ...binding, toolUseIds: ["toolu_1"] }), null);
+  } finally {
+    store.clearClaudeThinkingStore();
+  }
+});

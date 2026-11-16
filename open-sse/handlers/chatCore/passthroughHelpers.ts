@@ -469,11 +469,13 @@ export function stripHistoricalThinkingForSignatureRecovery<T>(body: T): T {
     if (!message || message.role !== "assistant" || !Array.isArray(message.content)) {
       return [message];
     }
-    if (protectedAssistantIndexes.has(index) && !dropActiveThinking) {
+    if (protectedAssistantIndexes.has(index)) {
       const downgraded = downgradeRestoredClaudeThinking(message.content);
-      if (!downgraded) return [message];
-      changed = true;
-      return [{ ...message, content: downgraded as typeof message.content }];
+      if (!dropActiveThinking) {
+        if (!downgraded) return [message];
+        changed = true;
+        return [{ ...message, content: downgraded as typeof message.content }];
+      }
     }
 
     const content = message.content.filter((block) => !isThinkingBlock(block));
