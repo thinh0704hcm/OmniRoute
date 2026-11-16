@@ -6,9 +6,8 @@ const {
   isAnthropicThinkingSignatureError,
   stripHistoricalThinkingForSignatureRecovery,
 } = await import("@omniroute/open-sse/handlers/chatCore/passthroughHelpers.ts");
-const { recoverAnthropicThinkingSignature } = await import(
-  "@omniroute/open-sse/handlers/chatCore/thinkingSignatureRecovery.ts"
-);
+const { recoverAnthropicThinkingSignature } =
+  await import("@omniroute/open-sse/handlers/chatCore/thinkingSignatureRecovery.ts");
 
 function makeHistory() {
   return {
@@ -296,4 +295,83 @@ test("Anthropic thinking-signature recovery contract", async (t) => {
     assert.equal(attempts, 1);
     assert.equal(stripHistoricalThinkingForSignatureRecovery(body), body);
   });
+});
+
+test("Claude 5.5 recovers a rejected signature inside an active tool loop", async (t) => {
+  for (const model of [
+    "claude-sonnet-5-5",
+    "claude/claude-sonnet-5-5-xhigh",
+    "claude-haiku-5-5",
+    "claude-opus-5-5",
+  ]) {
+    await t.test(model, async () => {
+      const body = {
+        ...makeHistory(),
+        model,
+        thinking: { type: "adaptive" },
+        output_config: { effort: "xhigh" },
+      };
+      const snapshot = structuredClone(body);
+      const calls: (typeof body)[] = [];
+      const out = await executeWithAnthropicThinkingSignatureRecovery({
+        provider: "claude",
+        body,
+        execute: async (requestBody) => {
+          calls.push(requestBody as typeof body);
+          return calls.length === 1
+            ? {
+                status: 400,
+                message: "messages.3.content.0: Invalid `signature` in `thinking` block",
+              }
+            : { status: 200, message: "ok" };
+        },
+        getError: (result) => (result.status >= 400 ? result : null),
+      });
+
+      assert.equal(out.retried, true);
+      assert.equal(calls.length, 2);
+      assert.equal(out.result.status, 200);
+      assert.deepEqual(body, snapshot, "never mutate the caller's history");
+      assert.deepEqual(
+        calls[1],
+        {
+          ...snapshot,
+          messages: snapshot.messages.map((message) => ({
+            ...message,
+            content: message.content.filter((block) => block.type !== "thinking"),
+          })),
+        },
+        "remove rejected reasoning while preserving text, tool calls/results and configuration"
+      );
+    });
+  }
+});
+
+test("Claude 5.5 can recover when all thinking belongs to the active cycle", () => {
+  const body = makeHistory();
+  body.model = "claude-sonnet-5-5";
+  body.messages = body.messages.slice(2);
+  const recovered = stripHistoricalThinkingForSignatureRecovery(body);
+  assert.notEqual(recovered, body);
+  assert.equal(
+    recovered.messages.some((message) =>
+      message.content.some((block) => block.type === "thinking")
+    ),
+    false
+  );
+});
+
+test("Claude 5.5 recovery omits thinking-only turns without leaving empty content", () => {
+  const body = {
+    model: "claude-sonnet-5-5",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "start" }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: "", signature: "REJECTED" }] },
+      { role: "user", content: [{ type: "text", text: "continue" }] },
+    ],
+  };
+  assert.deepEqual(stripHistoricalThinkingForSignatureRecovery(body).messages, [
+    body.messages[0],
+    body.messages[2],
+  ]);
 });

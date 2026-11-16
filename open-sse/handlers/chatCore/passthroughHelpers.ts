@@ -1,7 +1,10 @@
 import { FORMATS } from "../../translator/formats.ts";
 import { isVerifiedNativeCodexRequest } from "../../config/codexIdentity.ts";
 import { isClaudeCodeCompatibleProvider } from "../../services/claudeCodeCompatible.ts";
-import { downgradeRestoredClaudeThinking } from "../../services/claudeThinkingStore.ts";
+import {
+  downgradeRestoredClaudeThinking,
+  normalizeClaudeThinkingModel,
+} from "../../services/claudeThinkingStore.ts";
 import {
   disableManualThinkingWithoutFinalBlock,
   type ClaudeRequestBody,
@@ -416,6 +419,8 @@ export function stripLatestAssistantThinkingForModifiedRecovery<T>(body: T): T {
  * block OmniRoute itself restored from claudeThinkingStore (the client never sent
  * it): it is dropped and forgotten, so a rejected restored signature is still
  * recoverable. Manual thinking is disabled if that leaves the final tool turn bare.
+ * Claude 5.5 accepts missing thinking even in the active cycle, so its exact-error
+ * retry removes all thinking rather than preserving the rejected signature.
  *
  * This helper is intentionally NOT used eagerly. Normal same-model requests must
  * retain their thinking history, cache shape, and current-model semantics.
@@ -427,6 +432,9 @@ export function stripHistoricalThinkingForSignatureRecovery<T>(body: T): T {
   const record = body as Record<string, unknown>;
   if (!Array.isArray(record.messages)) return body;
 
+  const dropActiveThinking = /^claude-(?:sonnet|haiku|opus)-5-5(?:-|$)/.test(
+    normalizeClaudeThinkingModel(record.model)
+  );
   const messages = record.messages as MessageLike[];
   const protectedAssistantIndexes = new Set<number>();
   let cursor = messages.length - 1;
@@ -457,21 +465,21 @@ export function stripHistoricalThinkingForSignatureRecovery<T>(body: T): T {
   }
 
   let changed = false;
-  const recoveredMessages = messages.map((message, index) => {
+  const recoveredMessages = messages.flatMap((message, index) => {
     if (!message || message.role !== "assistant" || !Array.isArray(message.content)) {
-      return message;
+      return [message];
     }
-    if (protectedAssistantIndexes.has(index)) {
+    if (protectedAssistantIndexes.has(index) && !dropActiveThinking) {
       const downgraded = downgradeRestoredClaudeThinking(message.content);
-      if (!downgraded) return message;
+      if (!downgraded) return [message];
       changed = true;
-      return { ...message, content: downgraded as typeof message.content };
+      return [{ ...message, content: downgraded as typeof message.content }];
     }
 
     const content = message.content.filter((block) => !isThinkingBlock(block));
-    if (content.length === message.content.length) return message;
+    if (content.length === message.content.length) return [message];
     changed = true;
-    return { ...message, content };
+    return content.length > 0 ? [{ ...message, content }] : [];
   });
 
   if (!changed) return body;
