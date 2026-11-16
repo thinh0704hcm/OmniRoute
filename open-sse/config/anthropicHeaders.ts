@@ -148,7 +148,7 @@ export function hasCodeExecutionTool(body: unknown): boolean {
   });
 }
 
-/** Anthropic's Advisor beta only applies while its native server tool is present. */
+/** Advisor tools can be declared in the body or inherited from Anthropic's thread state. */
 export function hasAdvisorTool(body: unknown): boolean {
   if (!body) return false;
   let parsed: unknown = body;
@@ -161,6 +161,16 @@ export function hasAdvisorTool(body: unknown): boolean {
   }
   if (!parsed || typeof parsed !== "object") return false;
   const tools = (parsed as { tools?: unknown }).tools;
+  const thread = (parsed as { thread?: Record<string, unknown> }).thread;
+  if (
+    tools === undefined &&
+    thread?.type === "continue" &&
+    !Array.isArray(thread) &&
+    typeof thread.previous_message_id === "string" &&
+    thread.previous_message_id.trim()
+  ) {
+    return true;
+  }
   if (!Array.isArray(tools)) return false;
   return tools.some((tool) => {
     if (!tool || typeof tool !== "object") return false;
@@ -365,7 +375,8 @@ export const FORWARDABLE_CLIENT_BETAS = Object.freeze([
  *
  * `body` (optional) gate: when supplied, the Skills beta requires a
  * `code_execution` tool (#14200) and the Advisor beta requires its native
- * `advisor_*` tool. When omitted or null, backward-compatible allowlist
+ * `advisor_*` tool, including tools inherited by a thread continuation. When omitted or null,
+ * backward-compatible allowlist
  * forwarding is preserved.
  */
 export function mergeClientAnthropicBeta(

@@ -22,6 +22,8 @@ const originalFetch = globalThis.fetch;
 
 test.after(async () => {
   globalThis.fetch = originalFetch;
+  const { waitForCallLogSaves } = await import("../../src/lib/usage/callLogs.ts");
+  await waitForCallLogSaves(10_000);
   for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
   core.resetDbInstance();
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -114,6 +116,43 @@ test("handleChatCore answers 400 and never calls the upstream for a thread reque
   // Anthropic SDK clients that opt into continue_unthreaded read this code to resend unthreaded.
   assert.equal(payload.error?.details?.error_code, "thread_unsupported_request");
   assert.equal(fetchCalls, 0, "the upstream must not receive a history-less delta");
+});
+
+test("native Claude continuation forwards the Advisor beta for inherited tools", async () => {
+  let upstreamBeta = "";
+  globalThis.fetch = async (_url, init) => {
+    upstreamBeta = new Headers(init?.headers).get("anthropic-beta") ?? "";
+    const upstreamBody = JSON.parse(String(init?.body)) as Json;
+    assert.equal(upstreamBody.tools, undefined);
+    assert.deepEqual(upstreamBody.thread, { type: "continue", previous_message_id: "msg_1" });
+    return Response.json({
+      id: "msg_advisor_continued",
+      type: "message",
+      role: "assistant",
+      model: "claude-sonnet-5-5",
+      content: [{ type: "text", text: "Advisor retained." }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 4, output_tokens: 2 },
+    });
+  };
+  const body = { ...threadBody(), model: "claude-sonnet-5.5" };
+  const result = await handleChatCore({
+    body,
+    modelInfo: { provider: "claude", model: "claude-sonnet-5-5" },
+    credentials: { apiKey: "test-key", providerSpecificData: {} },
+    log: { debug() {}, info() {}, warn() {}, error() {} },
+    clientRawRequest: {
+      endpoint: "/v1/messages",
+      body,
+      headers: new Headers({
+        "user-agent": "claude-cli/2.1.325 (external, cli)",
+        "anthropic-beta": "advisor-tool-2026-03-01,message-threads-2026-08-12",
+      }),
+    },
+  });
+  assert.equal(result.success, true, await result.response.text());
+  assert.ok(upstreamBeta.split(",").includes("advisor-tool-2026-03-01"));
+  assert.ok(upstreamBeta.split(",").includes("message-threads-2026-08-12"));
 });
 
 test("a translation failure forwards only a public-safe detail code", async () => {
