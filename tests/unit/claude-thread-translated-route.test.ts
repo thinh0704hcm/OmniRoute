@@ -253,6 +253,12 @@ for (const failure of [
     message:
       "No thread state was found for the requested `previous_message_id`. Replay the full conversation to start a new Thread.",
   },
+  {
+    status: 400,
+    code: "thread_unsupported_request",
+    message:
+      "thread: the request does not match the stored Thread for the requested `previous_message_id`; differing field(s): system.",
+  },
 ]) {
   for (const stream of [false, true]) {
     test(`${failure.code} asks Claude Code to replay full history (stream=${stream})`, async () => {

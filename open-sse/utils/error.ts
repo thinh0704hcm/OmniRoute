@@ -93,12 +93,8 @@ export function buildErrorBody(
     },
   };
 
-  if (
-    statusCode === 400 &&
-    safeMessage.includes("the request does not match the stored Thread") &&
-    safeMessage.includes("anthropic-beta")
-  ) {
-    // Claude Code can replay full history when an older thread used different gateway betas.
+  if (statusCode === 400 && safeMessage.includes("the request does not match the stored Thread")) {
+    // A changed thread fingerprint needs the SDK to replay full history.
     body.error.type = "invalid_request_error";
     body.error.code = "thread_unsupported_request";
     body.error.details = { error_code: "thread_unsupported_request" };
