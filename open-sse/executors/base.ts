@@ -17,6 +17,7 @@ import {
 import {
   applyStainlessHeaders,
   ADVISOR_TOOL_BETA,
+  FORWARDABLE_CLAUDE_THREAD_BETAS,
   getClaudeCliBillingVersion,
   mergeCcHeaders,
   mergeClientAnthropicBeta,
@@ -1379,7 +1380,18 @@ export class BaseExecutor {
             // of force-injecting thinking/effort betas it never requested (#3415).
             const clientAnthropicBeta =
               clientHeaders?.["anthropic-beta"] ?? clientHeaders?.["Anthropic-Beta"] ?? null;
-            const selectedBetaFlags = selectBetaFlags(tb, null, clientAnthropicBeta);
+            const thread = tb.thread as { type?: unknown } | undefined;
+            const preserveThreadBetas =
+              this.provider === "claude" &&
+              typeof clientAnthropicBeta === "string" &&
+              clientAnthropicBeta.trim().length > 0 &&
+              (thread?.type === "create" || thread?.type === "continue");
+            // Thread betas are immutable; delta bodies omit the fields that shaped the first turn.
+            const selectedBetaFlags = selectBetaFlags(
+              preserveThreadBetas ? {} : tb,
+              null,
+              clientAnthropicBeta
+            );
             const routedBetaFlags =
               this.provider === "claude" ||
               this.provider === "anthropic" ||
@@ -1398,13 +1410,13 @@ export class BaseExecutor {
               "anthropic-beta": mergeClientAnthropicBeta(
                 routedBetaFlags,
                 clientAnthropicBeta,
-                undefined,
+                preserveThreadBetas ? FORWARDABLE_CLAUDE_THREAD_BETAS : undefined,
                 // Gate the client-negotiated context-1m beta on the RESOLVED target:
                 // combo/fallback can route a request negotiated for a [1m] sibling onto a
                 // model that does not qualify (e.g. Haiku), which Anthropic rejects (#10119).
                 model,
                 // Gate skills-2025-10-02 on presence of code_execution tool in transformed body (#14200):
-                tb
+                preserveThreadBetas ? undefined : tb
               ),
               "anthropic-dangerous-direct-browser-access": "true",
               "x-app": "cli",

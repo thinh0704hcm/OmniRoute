@@ -31,6 +31,7 @@ import {
   clampGlobalAttempts,
   resolveDelayMs,
   isLocalProcessPressureResponse,
+  isThreadReplayResponse,
 } from "./comboPredicates.ts";
 import { readAttemptFailure } from "./attemptFailure.ts";
 import {
@@ -449,11 +450,15 @@ async function evaluatePinnedResponse(args: {
     );
     return null;
   }
-  if (
-    pinnedResult.status === 503 &&
-    isLocalProcessPressureResponse(pinnedResult, (await readAttemptFailure(pinnedResult)).errorBody)
-  )
-    return pinnedResult;
+  if ([400, 404, 503].includes(pinnedResult.status)) {
+    const { errorBody } = await readAttemptFailure(pinnedResult);
+    if (
+      isLocalProcessPressureResponse(pinnedResult, errorBody) ||
+      isThreadReplayResponse(pinnedResult, errorBody)
+    ) {
+      return pinnedResult;
+    }
+  }
   const pinnedStatus = pinnedResult.status || 500;
   // 402 must fall through like 401: handleNoCredentials() surfaces a
   // credits-exhausted account as 402 (#12441 kept 401 for expired/banned), and

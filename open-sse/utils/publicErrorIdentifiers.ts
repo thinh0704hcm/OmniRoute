@@ -279,6 +279,7 @@ const SAFE_PUBLIC_ERROR_IDENTIFIERS = new Set([
   "subscription_required",
   "system_key_policy_invalid",
   "thread_unsupported_request",
+  "thread_not_found",
   "timeout",
   "timeout_error",
   "tls_circuit_open",

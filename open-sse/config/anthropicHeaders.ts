@@ -357,6 +357,13 @@ export const FORWARDABLE_CLIENT_BETAS = Object.freeze([
   "fast-mode-2026-02-01",
 ]);
 
+export const FORWARDABLE_CLAUDE_THREAD_BETAS = Object.freeze([
+  ...FORWARDABLE_CLIENT_BETAS,
+  ...ANTHROPIC_BETA_CLAUDE_OAUTH.split(","),
+  MID_CONVERSATION_SYSTEM_BETA,
+  "thinking-token-count-2026-05-13",
+]);
+
 /**
  * Union an `anthropic-beta` comma-list with the allowlisted client-negotiated
  * betas, preserving base order and appending only NEW tokens (deduped,

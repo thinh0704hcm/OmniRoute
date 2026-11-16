@@ -513,6 +513,17 @@ export function isLocalProcessPressureResponse(response: Response, body: unknown
   return code === "resource_pressure" || code === "heap_pressure";
 }
 
+/** Preserve the SDK's full-history replay signal across every combo boundary. */
+export function isThreadReplayResponse(response: Response, body: unknown): boolean {
+  if (![400, 404].includes(response.status) || !body || typeof body !== "object") return false;
+  const error = (body as { error?: { code?: unknown; details?: { error_code?: unknown } } }).error;
+  const code = error?.details?.error_code ?? error?.code;
+  return (
+    (response.status === 400 && code === "thread_unsupported_request") ||
+    (response.status === 404 && code === "thread_not_found")
+  );
+}
+
 export function isComboTargetTimeoutFailure(error?: {
   code?: string | null;
   type?: string | null;

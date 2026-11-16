@@ -155,6 +155,72 @@ test("native Claude continuation forwards the Advisor beta for inherited tools",
   assert.ok(upstreamBeta.split(",").includes("message-threads-2026-08-12"));
 });
 
+test("native threaded requests keep the same negotiated beta set when inherited fields disappear", async () => {
+  const captured: string[] = [];
+  globalThis.fetch = async (_url, init) => {
+    captured.push(new Headers(init?.headers).get("anthropic-beta") ?? "");
+    return Response.json({
+      id: "msg_thread",
+      type: "message",
+      role: "assistant",
+      model: "claude-sonnet-5-5",
+      content: [{ type: "text", text: "OK" }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 2, output_tokens: 1 },
+    });
+  };
+  for (const fields of [
+    {
+      system: "You are a coding assistant.",
+      tools: [{ type: "advisor_20260301", name: "advisor", model: "claude-opus-5-5" }],
+      speed: "standard",
+    },
+    { system: "You are a coding assistant.", tools: [] },
+    {},
+  ]) {
+    for (const thread of [{ type: "create" }, { type: "continue", previous_message_id: "msg_1" }]) {
+      const body = {
+        model: "claude-sonnet-5-5",
+        max_tokens: 64,
+        stream: false,
+        messages: [{ role: "user", content: "OK" }],
+        ...(thread.type === "create" ? fields : {}),
+        thread,
+      };
+      const result = await handleChatCore({
+        body,
+        modelInfo: { provider: "claude", model: "claude-sonnet-5-5" },
+        credentials: { apiKey: "test-key", providerSpecificData: {} },
+        log: { debug() {}, info() {}, warn() {}, error() {} },
+        clientRawRequest: {
+          endpoint: "/v1/messages",
+          body,
+          headers: new Headers({
+            "user-agent": "claude-cli/2.1.325 (external, cli)",
+            "anthropic-beta": [
+              "claude-code-20250219",
+              "message-threads-2026-08-12",
+              "advisor-tool-2026-03-01",
+              "skills-2025-10-02",
+              "fast-mode-2026-02-01",
+              "mid-conversation-system-2026-04-07",
+              "unknown-client-beta",
+            ].join(","),
+          }),
+        },
+      });
+      assert.equal(result.success, true, await result.response.text());
+    }
+  }
+  assert.equal(new Set(captured).size, 1, "body shape must not change a thread's beta set");
+  assert.ok(captured[0].includes("oauth-2025-04-20"));
+  assert.ok(captured[0].includes("advisor-tool-2026-03-01"));
+  assert.ok(captured[0].includes("skills-2025-10-02"));
+  assert.ok(captured[0].includes("mid-conversation-system-2026-04-07"));
+  assert.ok(!captured[0].includes("unknown-client-beta"));
+  assert.ok(!captured[0].includes("advanced-tool-use-2025-11-20"));
+});
+
 test("a translation failure forwards only a public-safe detail code", async () => {
   const { createTranslationFailureResult } =
     await import("../../open-sse/handlers/chatCore/translationFailure.ts");
@@ -173,3 +239,57 @@ test("a translation failure forwards only a public-safe detail code", async () =
     assert.equal(body.error.details, undefined, unsafe.slice(0, 20));
   }
 });
+
+for (const failure of [
+  {
+    status: 400,
+    code: "thread_unsupported_request",
+    message:
+      "thread: the request does not match the stored Thread for the requested `previous_message_id`; differing field(s): anthropic-beta. These fields must stay the same across a Thread's turns.",
+  },
+  {
+    status: 404,
+    code: "thread_not_found",
+    message:
+      "No thread state was found for the requested `previous_message_id`. Replay the full conversation to start a new Thread.",
+  },
+]) {
+  for (const stream of [false, true]) {
+    test(`${failure.code} asks Claude Code to replay full history (stream=${stream})`, async () => {
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls++;
+        return Response.json(
+          {
+            error: {
+              type: "invalid_request_error",
+              message: failure.message,
+            },
+          },
+          { status: failure.status }
+        );
+      };
+      const body = { ...threadBody(), model: "claude-sonnet-5.5", stream };
+      const result = await handleChatCore({
+        body,
+        modelInfo: { provider: "claude", model: "claude-sonnet-5-5" },
+        credentials: { apiKey: "test-key", providerSpecificData: {} },
+        log: { debug() {}, info() {}, warn() {}, error() {} },
+        clientRawRequest: {
+          endpoint: "/v1/messages",
+          body,
+          headers: new Headers({
+            "user-agent": "claude-cli/2.1.325 (external, cli)",
+            "anthropic-beta": "advisor-tool-2026-03-01,message-threads-2026-08-12",
+          }),
+        },
+      });
+      assert.equal(calls, 1, "a thread mismatch must not rotate or retry the account");
+      assert.equal(result.response.status, failure.status);
+      assert.match(result.response.headers.get("content-type") ?? "", /application\/json/);
+      const payload = await result.response.json();
+      assert.equal(payload.error.type, "invalid_request_error");
+      assert.equal(payload.error.details.error_code, failure.code);
+    });
+  }
+}

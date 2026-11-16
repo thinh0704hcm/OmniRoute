@@ -8,7 +8,7 @@
  * message/code/type crosses the canonical sanitizer; raw internal fields stay outside this body.
  */
 
-import { buildErrorBody, sanitizeErrorMessage } from "../../utils/error.ts";
+import { buildErrorBody, createErrorResult, sanitizeErrorMessage } from "../../utils/error.ts";
 
 export interface SafeErrorMetadata {
   code?: string;
@@ -72,6 +72,9 @@ export function createStreamingErrorResult(
   type?: string
 ) {
   const errorBody = buildErrorBody(statusCode, message, undefined, { code, type });
+  if (errorBody.error.details) {
+    return createErrorResult(statusCode, message, null, code, type);
+  }
 
   const body = `data: ${JSON.stringify(errorBody)}\n\ndata: [DONE]\n\n`;
 

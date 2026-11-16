@@ -41,6 +41,7 @@ interface ErrorResponseBody {
     message: string;
     type?: string;
     code?: string;
+    details?: { error_code: string };
     reason?: string;
     /** Seconds until the caller may retry — only ever set for a resolved FUTURE instant. */
     retry_after?: number;
@@ -91,6 +92,22 @@ export function buildErrorBody(
       ...retryAfterFields,
     },
   };
+
+  if (
+    statusCode === 400 &&
+    safeMessage.includes("the request does not match the stored Thread") &&
+    safeMessage.includes("anthropic-beta")
+  ) {
+    // Claude Code can replay full history when an older thread used different gateway betas.
+    body.error.type = "invalid_request_error";
+    body.error.code = "thread_unsupported_request";
+    body.error.details = { error_code: "thread_unsupported_request" };
+  }
+  if (statusCode === 404 && safeMessage.includes("No thread state was found")) {
+    body.error.type = "invalid_request_error";
+    body.error.code = "thread_not_found";
+    body.error.details = { error_code: "thread_not_found" };
+  }
 
   if (upstreamDetails !== undefined && upstreamDetails !== null) {
     const sanitized = sanitizeUpstreamDetails(upstreamDetails);
@@ -792,7 +809,7 @@ export function createErrorResult(
   // `result.error`/`rawMessage`/`errorType`/`errorCode` stay untouched so
   // server-side classification (checkFallbackError, combo retry logic, etc.)
   // never sees a different value depending on this flag.
-  if (opts?.passthrough) {
+  if (opts?.passthrough && !body.error.details) {
     const passthroughResponse = buildPassthroughErrorResponse(
       statusCode,
       upstreamDetails,

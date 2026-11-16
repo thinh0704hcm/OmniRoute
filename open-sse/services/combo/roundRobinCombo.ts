@@ -114,6 +114,7 @@ import {
   isAccountSemaphoreCapacityFailure,
   isLocalQueueCapacityErrorBody,
   isLocalProcessPressureResponse,
+  isThreadReplayResponse,
   isProviderCircuitOpenResult,
   toRecordedTarget,
   getExhaustedTargetSkipReason,
@@ -1119,9 +1120,10 @@ export async function handleRoundRobinCombo({
           } catch {
             logRetryHintUnreadable(log, "COMBO-RR", modelStr, result.status, "clone failed");
           }
-          // Process-wide shedding is terminal, not a target failure. Preserve the
-          // original body/headers and leave health, semaphore cooldown and pins alone.
-          if (isLocalProcessPressureResponse(result, errorBody)) {
+          if (
+            isLocalProcessPressureResponse(result, errorBody) ||
+            isThreadReplayResponse(result, errorBody)
+          ) {
             rrEvents.failed(
               errorText || `HTTP ${result.status}`,
               Date.now() - startTime,

@@ -1,5 +1,5 @@
 import { readAttemptFailure } from "./attemptFailure.ts";
-import { isLocalProcessPressureResponse } from "./comboPredicates.ts";
+import { isLocalProcessPressureResponse, isThreadReplayResponse } from "./comboPredicates.ts";
 import type {
   ComboLogger,
   HandleSingleModel,
@@ -78,11 +78,15 @@ export async function attemptCompatRejectedFallback(
       effectiveComboStrategy: ctx.strategy,
       fallbackAttempts: i,
     });
-    if (
-      result.status === 503 &&
-      isLocalProcessPressureResponse(result, (await readAttemptFailure(result)).errorBody)
-    )
-      return result;
+    if ([400, 404, 503].includes(result.status)) {
+      const { errorBody } = await readAttemptFailure(result);
+      if (
+        isLocalProcessPressureResponse(result, errorBody) ||
+        isThreadReplayResponse(result, errorBody)
+      ) {
+        return result;
+      }
+    }
     if (result.ok) {
       ctx.log.info("COMBO", `Last-resort compat fallback succeeded via ${target.modelStr}`);
       return result;

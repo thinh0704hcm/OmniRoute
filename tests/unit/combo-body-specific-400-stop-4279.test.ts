@@ -83,3 +83,53 @@ test("#4279 combo stops at the first body-specific 400 instead of trying every t
   );
   assert.equal(result.status, 400, "the combo must surface the body-specific 400 to the client");
 });
+
+for (const failure of [
+  {
+    status: 400,
+    code: "thread_unsupported_request",
+    message:
+      "thread: the request does not match the stored Thread for the requested `previous_message_id`; differing field(s): anthropic-beta.",
+  },
+  {
+    status: 404,
+    code: "thread_not_found",
+    message: "No thread state was found for the requested `previous_message_id`.",
+  },
+]) {
+  for (const strategy of ["priority", "round-robin"]) {
+    for (const nested of [false, true]) {
+      test(`${failure.code} survives ${strategy} combo fallback (nested=${nested})`, async () => {
+        const { createErrorResult } = await import("../../open-sse/utils/error.ts");
+        const called: string[] = [];
+        const child = {
+          ...makeCombo(["claude/claude-sonnet-5-5", "claude/claude-opus-5-5"]),
+          name: `thread-child-${failure.status}-${strategy}`,
+          strategy,
+        };
+        const combo = nested
+          ? {
+              ...makeCombo([child.name, "claude/claude-haiku-5-5"]),
+              name: `thread-parent-${failure.status}-${strategy}`,
+              strategy,
+            }
+          : child;
+        const result = await handleComboChat({
+          body: { model: "test", messages: [{ role: "user", content: "hi" }] },
+          combo,
+          handleSingleModel: async (_body, modelStr) => {
+            called.push(modelStr);
+            return createErrorResult(failure.status, failure.message).response;
+          },
+          log,
+          settings: {},
+          allCombos: nested ? [child] : [],
+        });
+        assert.equal(called.length, 1, `must stop at the first replay signal: ${called}`);
+        assert.equal(result.status, failure.status);
+        const body = await result.json();
+        assert.equal(body.error.details.error_code, failure.code);
+      });
+    }
+  }
+}

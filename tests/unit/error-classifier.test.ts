@@ -199,6 +199,16 @@ test("classifyProviderError: other request-resource 404 shapes do not poison mod
   }
 });
 
+test("a missing Anthropic thread is request-scoped and cannot trigger model fallback", async () => {
+  const { isModelUnavailableError } =
+    await import("../../open-sse/services/modelFamilyFallback.ts");
+  const message = "No thread state was found for the requested `previous_message_id`.";
+  assert.equal(isResourceNotFoundResponse(message), true);
+  assert.equal(classifyProviderError(404, message, "claude"), null);
+  assert.equal(isModelUnavailableError(404, message, "claude"), false);
+  assert.equal(isModelUnavailableError(404, "model does not exist", "claude"), true);
+});
+
 test("classifyProviderError: Cloudflare 1010 (browser signature) => FINGERPRINT_REJECTION, not FORBIDDEN/banned", () => {
   // Verbatim body shape from the 2026-08-08 incident: the gateway wraps the
   // upstream Cloudflare error inside error.message as a nested JSON string.

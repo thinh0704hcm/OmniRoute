@@ -67,6 +67,7 @@ import {
   isAccountSemaphoreCapacityFailure,
   isLocalQueueCapacityErrorBody,
   isLocalProcessPressureResponse,
+  isThreadReplayResponse,
   toRecordedTarget,
   resolveDelayMs,
   isModelScoped400,
@@ -824,7 +825,10 @@ export async function executeTargetAttempt(
     const { errorText, errorBody, structuredError } = failure;
     // Return the original verdict before retry hints, health or affinity mutations.
     // The attempt loop treats this as fatal and cancels already-running hedges.
-    if (isLocalProcessPressureResponse(result, errorBody)) {
+    if (
+      isLocalProcessPressureResponse(result, errorBody) ||
+      isThreadReplayResponse(result, errorBody)
+    ) {
       return { ok: false, response: result };
     }
     const retryAfter = resolveAttemptRetryAfter(failure);

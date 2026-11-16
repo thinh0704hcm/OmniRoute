@@ -17,6 +17,7 @@ import {
   requestScopedReplayKey,
   isLocalProcessPressureResponse,
   classifyQualityFailure,
+  isThreadReplayResponse,
 } from "./comboPredicates.ts";
 import { readAttemptFailure } from "./attemptFailure.ts";
 import {
@@ -392,12 +393,14 @@ export async function executeRuntimeUnitCombo(args: {
         });
         return { response, unit };
       }
-      if (
-        response.status === 503 &&
-        isLocalProcessPressureResponse(response, (await readAttemptFailure(response)).errorBody)
-      ) {
-        // Do not replay a shed child or replace its response with an aggregate.
-        return { response, unit };
+      if ([400, 404, 503].includes(response.status)) {
+        const { errorBody } = await readAttemptFailure(response);
+        if (
+          isLocalProcessPressureResponse(response, errorBody) ||
+          isThreadReplayResponse(response, errorBody)
+        ) {
+          return { response, unit };
+        }
       }
       lastResponse = response;
       if (response.ok) {

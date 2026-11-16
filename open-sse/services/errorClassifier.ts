@@ -412,6 +412,7 @@ function responseBodyToString(responseBody: unknown): string {
 // These failures describe the request payload or constraints, not provider/model health.
 // Keep every expression bounded to avoid ReDoS on upstream-controlled error bodies.
 export const RESOURCE_NOT_FOUND_PATTERNS = [
+  /\bNo thread state was found\b/i,
   /\bfiles?\b[^\n]{0,160}\b(?:not found|does not exist)\b/i,
   /\b(?:not found|does not exist)\b[^\n]{0,160}\bfiles?\b/i,
   /\b(?:input[_ -]?file|file[_ -]?id|item|response|vector[_ -]?store|upload)\b[^\n]{0,160}\b(?:not found|does not exist)\b/i,
