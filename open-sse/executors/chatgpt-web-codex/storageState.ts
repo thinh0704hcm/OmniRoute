@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { atomicWriteFile, getConfigDir } from "../../vendor/codex-chatgpt-web/config.ts";
 import { loginVerificationMarkerPath } from "../../vendor/codex-chatgpt-web/browser-login.ts";
+import type { ChatGptWebCodexSecrets } from "./credentials.ts";
 
 function connectionSegment(connectionId: string): string {
   return createHash("sha256").update(connectionId).digest("hex").slice(0, 32);
@@ -134,7 +135,7 @@ export function ensureConnectionStorageState(connectionId: string, rawCookie: st
 
 export function ensureConnectionStorageStateFromCredential(
   connectionId: string,
-  credential: { cookie?: string; storageState?: Record<string, unknown> }
+  credential: ChatGptWebCodexSecrets
 ): string {
   if (credential.storageState) {
     if (!validStorageState(credential.storageState)) {
@@ -167,7 +168,7 @@ export function ensureConnectionStorageStateFromCredential(
         authenticated: true,
         verifiedAt: new Date().toISOString(),
         storageStateFingerprint: fingerprint,
-        pendingBrowserVerification: false,
+        pendingBrowserVerification: credential.requiresBrowserVerification === true,
       })}\n`
     );
     return paths.storageStatePath;

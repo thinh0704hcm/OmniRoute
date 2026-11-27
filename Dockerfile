@@ -1,3 +1,6 @@
+# Oracle opts the CLI image into the existing Chromium runtime stage.
+ARG OMNIROUTE_CLI_RUNTIME_BASE=runner-base
+
 # ── Common base with runtime deps ──────────────────────────────────────────
 # Pinned to a patch release (Dependabot bumps it) instead of the floating `26-trixie-slim`
 # tag: the floating tag let v3.8.52 ship with node 26.12.0, whose bundled root store still
@@ -429,7 +432,7 @@ ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
 
 USER node
 
-FROM runner-base AS runner-cli-core
+FROM ${OMNIROUTE_CLI_RUNTIME_BASE} AS runner-cli-core
 
 # Shared CLI runtime: retains every supported AI CLI while keeping Docker client
 # packages out of the common layer. Deployments without a Docker socket (including
@@ -440,8 +443,8 @@ FROM runner-base AS runner-cli-core
 # before the CMD inherited from runner-base runs.
 USER root
 
-# The CLI image can use the internal ChatGPT Web (Codex) Chromium sidecar over
-# CDP without installing a second browser in this container.
+# Playwright also supports CDP in the default CLI image. Oracle selects
+# runner-web to provide local Chromium for browser-backed providers.
 COPY --from=builder /app/node_modules/playwright-core ./node_modules/playwright-core
 COPY --from=builder /app/node_modules/playwright ./node_modules/playwright
 

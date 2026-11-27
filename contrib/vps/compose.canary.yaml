@@ -3,6 +3,7 @@
 services:
   redis:
     container_name: omniroute-canary-redis
+    image: redis:7.4.10-alpine
 
   omniroute:
     container_name: omniroute-canary

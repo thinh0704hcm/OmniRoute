@@ -2,6 +2,7 @@ export type ChatGptWebCodexSecrets = {
   cookie?: string;
   storageState?: Record<string, unknown>;
   runtimeKey?: string;
+  requiresBrowserVerification?: boolean;
 };
 
 const VERSION = 2;
@@ -48,6 +49,12 @@ export function decodeChatGptWebCodexSecrets(value: string): ChatGptWebCodexSecr
         ...(typeof parsed.runtimeKey === "string" && parsed.runtimeKey.trim()
           ? { runtimeKey: parsed.runtimeKey.trim() }
           : {}),
+      };
+    }
+    if (Array.isArray(parsed.cookies) && Array.isArray(parsed.origins)) {
+      return {
+        storageState: { cookies: parsed.cookies, origins: parsed.origins },
+        requiresBrowserVerification: true,
       };
     }
   } catch (error) {

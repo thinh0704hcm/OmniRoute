@@ -110,7 +110,8 @@ test("#9292: the Dockerfile still has runner-base / runner-web / runner-cli stag
     ["runner-base", "runner-web", CLI_CORE, ...CLI_FLAVORS]
   );
   assert.equal(stages[stages.length - 1].name, "runner-cli", "runner-cli stays the default target");
-  assert.equal(stage(CLI_CORE).base, "runner-base");
+  assert.match(dockerfile, /^ARG OMNIROUTE_CLI_RUNTIME_BASE=runner-base$/m);
+  assert.equal(stage(CLI_CORE).base, "${OMNIROUTE_CLI_RUNTIME_BASE}");
   for (const flavor of CLI_FLAVORS) assert.equal(stage(flavor).base, CLI_CORE);
 });
 

@@ -24,6 +24,12 @@ const remoteHelper = fs.readFileSync(
   "utf8"
 );
 
+test("Oracle canary selects Chromium and passes the bounded build settings to Docker", () => {
+  assert.match(deployCli, /"--build-arg",\s*"OMNIROUTE_CLI_RUNTIME_BASE=runner-web",/);
+  assert.match(deployCli, /"--build-arg",\s*"OMNIROUTE_BUILD_MEMORY_MB=6144",/);
+  assert.match(deployCli, /"--build-arg",\s*"OMNIROUTE_BUILD_WORKERS=2",/);
+});
+
 test("SSH startup deadlines outlast the remote Compose readiness wait", () => {
   const remoteWaitMs = Math.max(
     ...Array.from(

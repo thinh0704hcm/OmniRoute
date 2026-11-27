@@ -305,7 +305,10 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
       }
 
       const connectionId = input.credentials.connectionId?.trim();
-      const encodedCredentials = input.credentials.apiKey?.trim();
+      const apiKey = input.credentials.apiKey?.trim();
+      const importedCookie = input.credentials.providerSpecificData?.cookie;
+      const encodedCredentials =
+        apiKey || (typeof importedCookie === "string" ? importedCookie.trim() : "");
       if (!connectionId || !encodedCredentials) {
         return wrapped(
           errorResponse(401, "ChatGPT Web (Codex) connection credentials are missing"),
@@ -438,12 +441,16 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
         } finally {
           try {
             const storageState = readConnectionStorageState(storageStatePath);
-            await input.onCredentialsRefreshed?.({
-              apiKey: encodeChatGptWebCodexSecrets({
-                storageState,
-                runtimeKey: secrets.runtimeKey,
-              }),
+            const refreshed = encodeChatGptWebCodexSecrets({
+              storageState,
+              runtimeKey: secrets.runtimeKey,
             });
+            // Keep imported cookie rows editable via their original credential field.
+            await input.onCredentialsRefreshed?.(
+              apiKey
+                ? { apiKey: refreshed }
+                : { providerSpecificData: { ...providerData, cookie: refreshed } }
+            );
           } catch (refreshError) {
             input.log?.warn?.(
               "CHATGPT_WEB_CODEX",

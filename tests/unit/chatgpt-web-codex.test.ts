@@ -24,6 +24,7 @@ import {
 } from "../../open-sse/executors/chatgpt-web-codex/models.ts";
 import {
   ensureConnectionStorageState,
+  ensureConnectionStorageStateFromCredential,
   readConnectionStorageState,
 } from "../../open-sse/executors/chatgpt-web-codex/storageState.ts";
 import {
@@ -47,6 +48,7 @@ import {
   resolveBrowserConfig,
 } from "../../open-sse/vendor/codex-chatgpt-web/adapters/chatgpt-web/browser-worker.ts";
 import {
+  browserLoginStateExists,
   loginVerificationMarkerPath,
   writeVerificationMarker,
 } from "../../open-sse/vendor/codex-chatgpt-web/browser-login.ts";
@@ -448,6 +450,15 @@ test("legacy Cookie credentials remain decodable for one-time validation", () =>
     ).cookie,
     "session=value"
   );
+});
+
+test("a bare Playwright state remains pending browser verification", (t) => {
+  const fixture = { cookies: [], origins: [] };
+  const secrets = decodeChatGptWebCodexSecrets(JSON.stringify(fixture));
+  assert.deepEqual(secrets.storageState, fixture);
+  const path = ensureConnectionStorageStateFromCredential(crypto.randomUUID(), secrets);
+  t.after(() => rmSync(join(path, ".."), { recursive: true, force: true }));
+  assert.equal(browserLoginStateExists({ storageStatePath: path }), false);
 });
 
 test("tunnel status is ready only when the process is running and healthy", () => {
