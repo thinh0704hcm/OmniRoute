@@ -13,6 +13,7 @@ import {
 import {
   isAnthropicCompatibleProvider,
   isOpenAICompatibleProvider,
+  resolveProviderId,
   supportsBulkApiKey,
 } from "@/shared/constants/providers";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
@@ -33,6 +34,8 @@ import { getProxyForLevel } from "@/lib/db/settings";
 import { resolveProxyForProvider } from "@/lib/db/proxies";
 import { runWithProxyContext } from "@omniroute/open-sse/utils/proxyFetch.ts";
 import { rejectRetiredCommonChatGptWebProvider } from "@/lib/providers/chatgptWebRetirementResponse";
+import { isWebAccountProvider } from "@omniroute/open-sse/utils/webAccountCredentials.ts";
+import { createBulkWebAccount } from "@/lib/providers/bulkWebAccounts";
 
 // POST /api/providers/bulk — create multiple API-key connections for a single provider.
 // Partial-failure semantics: each entry succeeds or fails independently; the
@@ -67,6 +70,17 @@ export async function POST(request: Request) {
 
   const retirementResponse = rejectRetiredCommonChatGptWebProvider(provider);
   if (retirementResponse) return retirementResponse;
+
+  const canonicalProvider = resolveProviderId(provider);
+  if (isWebAccountProvider(canonicalProvider)) {
+    return createBulkWebAccount(request, {
+      provider: canonicalProvider,
+      entries,
+      priority,
+      globalPriority,
+      via: "bulk",
+    });
+  }
 
   const isManagedOrCompatible =
     isManagedProviderConnectionId(provider) ||

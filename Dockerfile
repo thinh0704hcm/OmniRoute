@@ -396,6 +396,8 @@ USER root
 # ensures the same playwright version is available at runtime for web-session providers.
 COPY --from=builder /app/node_modules/playwright-core ./node_modules/playwright-core
 COPY --from=builder /app/node_modules/playwright ./node_modules/playwright
+COPY --from=builder /app/node_modules/patchright ./node_modules/patchright
+COPY --from=builder /app/node_modules/patchright-core ./node_modules/patchright-core
 
 # xvfb is installed explicitly (#15300): zai-web needs a headed Chromium and the browser pool
 # starts a private Xvfb when the container has no DISPLAY.
@@ -408,8 +410,7 @@ COPY --from=builder /app/node_modules/playwright ./node_modules/playwright
 # start. The build creates /tmp/.X11-unix owned by `node`, which runs Xvfb.
 # Mode 0755 grants write permission only to the owner.
 # PLAYWRIGHT_BROWSERS_PATH puts the browsers under /home/node, owned by the runtime user.
-# /usr/bin/chromium points to Playwright's build for the system-browser lookups in
-# ChatGPT Web, Codex Web, and the Adobe Firefly login.
+# Keep /usr/bin/chromium for Playwright users and use Patchright's build for Codex Web.
 ENV PLAYWRIGHT_BROWSERS_PATH=/home/node/.cache/ms-playwright
 RUN apk add --no-cache fontconfig font-liberation font-opensans gtk-3 mesa mesa-glx \
      so:libnss3.so so:libnssutil3.so so:libsmime3.so so:libnspr4.so \
@@ -420,15 +421,19 @@ RUN apk add --no-cache fontconfig font-liberation font-opensans gtk-3 mesa mesa-
      xvfb xkbcomp xkeyboard-config \
   && install -d -o node -g node -m 0755 /tmp/.X11-unix \
   && node node_modules/playwright/cli.js install chromium \
+  && node node_modules/patchright/cli.js install chromium --no-shell \
   && for bin in "$PLAYWRIGHT_BROWSERS_PATH"/*/*/chrome "$PLAYWRIGHT_BROWSERS_PATH"/*/*/chrome-headless-shell; do \
        missing="$(/lib/ld-linux-*.so.* --list "$bin" 2>&1 | grep 'not found' || true)"; \
        if [ -n "$missing" ]; then echo "$bin is missing libraries:"; echo "$missing"; exit 1; fi; \
      done \
   && ln -sf "$(node -e 'process.stdout.write(require("playwright-core").chromium.executablePath())')" /usr/bin/chromium \
   && /usr/bin/chromium --version \
+  && ln -sf "$(node -e 'process.stdout.write(require("patchright-core").chromium.executablePath())')" /usr/bin/patchright-chromium \
+  && /usr/bin/patchright-chromium --version \
   && chown -R node:node /home/node/.cache
 
 ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
+ENV CHATGPT_WEB_CODEX_CHROME_PATH=/usr/bin/patchright-chromium
 
 USER node
 

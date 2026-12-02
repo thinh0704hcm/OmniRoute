@@ -1,6 +1,11 @@
 "use client";
 
 import Card from "@/shared/components/Card";
+import {
+  classifyWebAccountCredential,
+  isWebAccountCredential,
+  isWebAccountProvider,
+} from "@omniroute/open-sse/utils/webAccountCredentials.ts";
 import Icon from "@/shared/components/Icon";
 
 import { useState } from "react";
@@ -73,6 +78,19 @@ import {
 import { getWebSessionCredentialRequirement } from "../../webSessionCredentials";
 import { useOpenRouterPresetControl } from "../OpenRouterPresetInput";
 import WebSessionCredentialGuide from "../WebSessionCredentialGuide";
+import {
+  WebAccountModeButton,
+  WebAccountPhoneApproval,
+  WebAccountSignInFields,
+} from "./WebAccountSignInFields";
+import { useWebAccountAction } from "./webAccountAction";
+import {
+  emptyWebAccount,
+  encodeCodexCookieField,
+  encodeWebAccountForm,
+  webAccountFormComplete,
+  webAccountFormHasInput,
+} from "./webAccountForm";
 import HarImportButton from "../HarImportButton";
 import CcCompatibleRequestDefaultsFields from "./CcCompatibleRequestDefaultsFields";
 import type { ApiKeyHealthMap } from "./connectionApiKeyHealth";
@@ -267,6 +285,16 @@ export default function EditConnectionModal({
   const isLocalSelfHostedProvider = !!localProviderMetadata;
   const isGooglePse = provider === "google-pse-search";
   const isChatGptWebCodex = provider === "chatgpt-web-codex";
+  const webAccountProvider = isWebAccountProvider(provider) ? provider : null;
+  const [useSessionCookie, setUseSessionCookie] = useState(false);
+  const [webAccount, setWebAccount] = useState(emptyWebAccount);
+  const webAccountAction = useWebAccountAction(isOpen, webAccountProvider === "gemini-web-task");
+  const accountMode = !!webAccountProvider && !useSessionCookie;
+  const incompleteAccount =
+    webAccountProvider &&
+    accountMode &&
+    webAccountFormHasInput(webAccount) &&
+    !webAccountFormComplete(webAccountProvider, webAccount);
   const isAwsPolly = provider === "aws-polly";
   const isM365TierCapable = isM365TierCapableProvider(provider);
   const webSessionCredential = getWebSessionCredentialRequirement(provider);
@@ -324,6 +352,8 @@ export default function EditConnectionModal({
   if (isOpen && connection) {
     if (initializedFor?.connection !== connection || initializedFor.providerId !== providerId) {
       setInitializedFor({ connection, providerId });
+      setUseSessionCookie(false);
+      setWebAccount(emptyWebAccount);
       const effectiveProvider = connection.provider || providerId;
       const existingBaseUrl = stringField(connection.providerSpecificData?.baseUrl);
       const existingTargetFormat = stringField(connection.providerSpecificData?.targetFormat);
@@ -532,6 +562,24 @@ export default function EditConnectionModal({
         isChatGptWebCodex,
       })
     );
+  const resolveCredentialInput = () => {
+    if (!webAccountProvider) return formData.apiKey;
+    if (accountMode) {
+      return webAccountFormHasInput(webAccount)
+        ? encodeWebAccountForm(webAccountProvider, webAccount)
+        : "";
+    }
+    return formData.apiKey.trim()
+      ? classifyWebAccountCredential(webAccountProvider, formData.apiKey).value
+      : "";
+  };
+  const validateCredential = (credential: string) =>
+    webAccountAction.request(
+      "/api/providers/validate",
+      validateRequestBody(credential),
+      Boolean(webAccountProvider && isWebAccountCredential(credential)),
+      (response) => response.json()
+    );
   const handleValidate = async () => {
     if (
       !provider ||
@@ -544,12 +592,7 @@ export default function EditConnectionModal({
     setValidating(true);
     setValidationResult(null);
     try {
-      const res = await fetch("/api/providers/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: validateRequestBody(formData.apiKey),
-      });
-      const data = await res.json();
+      const data = await validateCredential(resolveCredentialInput());
       setValidationResult(data.valid ? "success" : "failed");
       if (
         data.valid &&
@@ -575,6 +618,7 @@ export default function EditConnectionModal({
     }
   };
   const handleSubmit = async () => {
+    if (incompleteAccount) return;
     setSaving(true);
     setSaveError(null);
     try {
@@ -625,19 +669,23 @@ export default function EditConnectionModal({
           validatedBaseUrl = checked.value;
         }
       }
-      if (!isOAuth && formData.apiKey) {
-        let isValid = validationResult === "success";
+      let credentialInput: string;
+      try {
+        credentialInput = resolveCredentialInput();
+      } catch (error) {
+        setSaveError(error instanceof Error ? error.message : t("failedSaveConnection"));
+        return;
+      }
+      if (!isOAuth && credentialInput) {
+        let isValid = !accountMode && validationResult === "success";
+        let validationError: string | null = null;
         if (!isValid) {
           try {
             setValidating(true);
             setValidationResult(null);
-            const res = await fetch("/api/providers/validate", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: validateRequestBody(formData.apiKey),
-            });
-            const data = await res.json();
+            const data = await validateCredential(credentialInput);
             isValid = !!data.valid;
+            validationError = validationErrorMessage(data.error);
             setValidationResult(isValid ? "success" : "failed");
             if (
               isValid &&
@@ -653,14 +701,17 @@ export default function EditConnectionModal({
             setValidating(false);
           }
         }
+        if (!isValid && webAccountProvider) {
+          setSaveError(
+            validationError || providerText(t, "webAccountSignInFailed", "Account sign-in failed.")
+          );
+          return;
+        }
         if (isValid) {
-          updates.apiKey = isChatGptWebCodex
-            ? JSON.stringify({
-                version: 1,
-                cookie: formData.apiKey.trim().replace(/^cookie\s*:\s*/i, ""),
-                ...(formData.runtimeKey.trim() ? { runtimeKey: formData.runtimeKey.trim() } : {}),
-              })
-            : formData.apiKey;
+          updates.apiKey =
+            isChatGptWebCodex && !isWebAccountCredential(credentialInput.trim())
+              ? encodeCodexCookieField(credentialInput.trim())
+              : credentialInput.trim();
           updates.testStatus = "active";
           updates.lastError = null;
           updates.lastErrorAt = null;
@@ -880,7 +931,15 @@ export default function EditConnectionModal({
     />
   ) : null;
   return (
-    <Modal isOpen={isOpen} title={t("editConnection")} onClose={onClose}>
+    <Modal
+      isOpen={isOpen}
+      title={
+        accountMode
+          ? providerText(t, "webAccountEditTitle", "Edit account sign-in")
+          : t("editConnection")
+      }
+      onClose={onClose}
+    >
       <div className="flex flex-col gap-4">
         <Input
           label={t("nameLabel")}
@@ -1051,9 +1110,37 @@ export default function EditConnectionModal({
           />
         </div>
         {saveError && <Notice variant="critical">{saveError}</Notice>}
+        {webAccountAction.phoneApproval && (
+          <WebAccountPhoneApproval progress={webAccountAction.phoneApproval} t={t} />
+        )}
         {!isOAuth && (
           <>
-            {webSessionCredential && (
+            {webAccountProvider && (
+              <WebAccountModeButton
+                accountMode={accountMode}
+                disabled={saving || validating}
+                t={t}
+                onClick={() => {
+                  setUseSessionCookie(!useSessionCookie);
+                  setSaveError(null);
+                  setValidationResult(null);
+                  setValidatedProviderSpecificData(undefined);
+                  setWebAccount(emptyWebAccount);
+                  setFormData({ ...formData, apiKey: "" });
+                }}
+              />
+            )}
+            {accountMode && (
+              <WebAccountSignInFields
+                fields={webAccount}
+                onChange={setWebAccount}
+                requiresTotp={isChatGptWebCodex}
+                disabled={saving || validating}
+                editing
+                t={t}
+              />
+            )}
+            {webSessionCredential && !accountMode && (
               <WebSessionCredentialGuide
                 requirement={webSessionCredential}
                 providerName={providerDisplayName}
@@ -1061,19 +1148,25 @@ export default function EditConnectionModal({
                 t={t}
               />
             )}
-            {provider && (
+            {provider && !accountMode && (
               <HarImportButton
                 provider={provider}
                 onImport={(apiKey) => setFormData({ ...formData, apiKey })}
               />
             )}
-            {!isNoAuthWebSessionCredential && (
+            {!accountMode && !isNoAuthWebSessionCredential && (
               <div className="flex gap-2">
                 <Input
                   label={apiCredentialLabel}
                   type="password"
                   value={formData.apiKey}
-                  onChange={(e) => setFormData({ ...formData, apiKey: e.target.value })}
+                  onChange={(e) => {
+                    setFormData({ ...formData, apiKey: e.target.value });
+                    if (webAccountProvider) {
+                      setValidationResult(null);
+                      setValidatedProviderSpecificData(undefined);
+                    }
+                  }}
                   placeholder={apiCredentialPlaceholder}
                   hint={apiCredentialHint}
                   className="flex-1"
@@ -1104,29 +1197,6 @@ export default function EditConnectionModal({
             )}
             {isChatGptWebCodex && (
               <Card.Section className="space-y-3">
-                <p className="text-sm font-medium text-text-main">{t("codexTunnelTitle")}</p>
-                <Input
-                  label={t("tunnelIdLabel")}
-                  value={formData.tunnelId}
-                  onChange={(event) => setFormData({ ...formData, tunnelId: event.target.value })}
-                  placeholder="tunnel_0123456789abcdef0123456789abcdef"
-                />
-                <Input
-                  label={t("tunnelRuntimeKeyNewLabel")}
-                  type="password"
-                  value={formData.runtimeKey}
-                  onChange={(event) => setFormData({ ...formData, runtimeKey: event.target.value })}
-                  hint={t("tunnelRuntimeKeyNewHint")}
-                  autoComplete="off"
-                />
-                <Input
-                  label={t("chatgptConnectorLabel")}
-                  value={formData.connectorName}
-                  onChange={(event) =>
-                    setFormData({ ...formData, connectorName: event.target.value })
-                  }
-                  placeholder={CHATGPT_WEB_CODEX_CONNECTOR_NAME}
-                />
                 <Button
                   variant="secondary"
                   disabled={doctorLoading || !connection.id}
@@ -1152,11 +1222,9 @@ export default function EditConnectionModal({
                       ["Browser", doctorStatus.browser?.ready],
                       [t("doctorStorageStateLabel"), doctorStatus.storageState?.ready],
                       [t("doctorLoginLabel"), doctorStatus.login?.ready],
-                      ["Temporary Chat", doctorStatus.temporaryChats?.ready],
-                      [t("doctorTunnelBinaryLabel"), doctorStatus.tunnelBinary?.ready],
-                      ["Tunnel", doctorStatus.tunnel?.ready],
-                      ["Connector", doctorStatus.connector?.ready],
-                      [t("doctorToolRoundtripLabel"), doctorStatus.toolRoundtrip?.ready],
+                      ["Chat", doctorStatus.chatComposer?.ready],
+                      ["Sol", doctorStatus.solAvailable],
+                      ["Pro", doctorStatus.proAvailable],
                       [t("doctorActiveTurnsLabel"), doctorStatus.runtime?.activeTurns],
                       [t("doctorWaitingTurnsLabel"), doctorStatus.runtime?.waitingTurns],
                     ].map(([label, ready]) => (
@@ -1723,7 +1791,7 @@ export default function EditConnectionModal({
           <Button
             onClick={handleSubmit}
             fullWidth
-            disabled={saving || (isGooglePse && !formData.cx.trim())}
+            disabled={saving || Boolean(incompleteAccount) || (isGooglePse && !formData.cx.trim())}
           >
             {saving ? t("saving") : t("save")}
           </Button>

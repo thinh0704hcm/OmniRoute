@@ -2798,6 +2798,29 @@
       "stream": "https://gemini.google.com/app"
     }
   },
+  "gemini-web-task": {
+    "format": "openai",
+    "headers": {
+      "apiKey": {
+        "Accept": "text/event-stream",
+        "Authorization": "Bearer <TOK>",
+        "Content-Type": "application/json"
+      },
+      "nonStream": {
+        "Authorization": "Bearer <TOK>",
+        "Content-Type": "application/json"
+      },
+      "oauth": {
+        "Accept": "text/event-stream",
+        "Authorization": "Bearer <TOK>",
+        "Content-Type": "application/json"
+      }
+    },
+    "url": {
+      "nonStream": "https://gemini.google.com/app",
+      "stream": "https://gemini.google.com/app"
+    }
+  },
   "ghe-copilot": {
     "format": "openai",
     "headers": {

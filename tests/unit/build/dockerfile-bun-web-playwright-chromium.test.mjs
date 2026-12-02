@@ -129,6 +129,8 @@ test("the release preflight smoke builds the real runner-web stage and launches 
       'echo "FROM scratch AS builder"',
       'echo "COPY node_modules/playwright /opt/playwright/node_modules/playwright"',
       'echo "COPY node_modules/playwright-core /opt/playwright/node_modules/playwright-core"',
+      'echo "COPY node_modules/patchright /opt/patchright/node_modules/patchright"',
+      'echo "COPY node_modules/patchright-core /opt/patchright/node_modules/patchright-core"',
       `printf '%s\\n' "$RUNTIME_OS"`,
       'echo "FROM runtime-os"',
       'echo "WORKDIR /app"',

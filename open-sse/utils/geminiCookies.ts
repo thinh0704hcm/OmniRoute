@@ -34,12 +34,17 @@ function cookiePairsFromJson(raw: string): string[] | null {
 }
 
 /** Normalize a pasted Gemini cookie header, bare PSID, or browser-export JSON. */
-export function normalizeGeminiCookieInput(raw: string, cookieName = "__Secure-1PSID"): string {
+export function normalizeGeminiCookieInput(
+  raw: string,
+  cookieName = "__Secure-1PSID",
+  { allowBare = true } = {}
+): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
   const jsonPairs = cookiePairsFromJson(trimmed);
   if (jsonPairs !== null) return jsonPairs.join("; ");
-  return trimmed.includes("=") ? trimmed : `${cookieName}=${trimmed}`;
+  if (trimmed.includes("=")) return trimmed;
+  return allowBare ? `${cookieName}=${trimmed}` : "";
 }
 
 /**

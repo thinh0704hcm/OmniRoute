@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 // Tool-call translation for web-cookie providers (DeepSeek Web, Perplexity Web, etc.).
 //
 // The web UIs accept only a single plain prompt string and have no native function
@@ -31,6 +32,8 @@ export interface SerializeToolsToPromptOptions {
   hardened?: boolean;
   /** Limit verbose client-tool descriptions without changing their parameter schemas. */
   descriptionMaxChars?: number;
+  /** Use a literal composer-friendly format for tools executed by the API client. */
+  externalToolProtocol?: boolean;
 }
 
 // Some web-cookie models (e.g. ds-web) wrap calls as `<tool_call name="...">{json}</tool_call>`
@@ -95,7 +98,7 @@ export function getToolNonce(tools: unknown): string {
   if (!Array.isArray(tools) || tools.length === 0) return "";
   let nonce = toolNonceMap.get(tools);
   if (!nonce) {
-    nonce = Math.random().toString(36).slice(2, 10);
+    nonce = randomBytes(8).toString("hex");
     toolNonceMap.set(tools, nonce);
     recentToolNonces.push(nonce);
     if (recentToolNonces.length > RECENT_TOOL_NONCE_LIMIT) recentToolNonces.shift();
@@ -556,6 +559,23 @@ export function serializeToolsToPrompt(
 
   if (lines.length === 0) return "";
 
+  const envelope = `<tool>{"name": "<tool_name>", "arguments": { ... }, "_nonce": "${nonce}"}</tool>`;
+  if (options.externalToolProtocol) {
+    return [
+      "The API client executes the functions listed below and sends their results in a later message. " +
+        "Your part is to write the function request as text in your reply.",
+      "When the user requests a listed function or the answer requires its result, including data lookups and workspace actions, " +
+        "reply with a single fenced text block containing the function request. Use the exact function name, JSON arguments, and nonce shown in this format:",
+      "```text",
+      envelope,
+      "```",
+      "Wait for the client to provide the function result before reporting it. Answer directly if the request can be completed without a listed function.",
+      "",
+      "Available tools:",
+      ...lines,
+    ].join("\n");
+  }
+
   return [
     "The client application provides tools beyond your built-in ones. They are NOT in your " +
       "native tool registry; they are invoked via a plain-text protocol: the client parses " +
@@ -563,7 +583,7 @@ export function serializeToolsToPrompt(
       "fully available to you; never claim they are unavailable. To invoke one, reply with " +
       "a single line containing a <tool> block",
     `with JSON that includes the secret binding "_nonce": "${nonce}":`,
-    `<tool>{"name": "<tool_name>", "arguments": { ... }, "_nonce": "${nonce}"}</tool>`,
+    envelope,
     "These client tools ARE available to you in this conversation. If the user asks you " +
       "to inspect, create, edit, or verify files, you MUST invoke the relevant client tool " +
       "before answering. Do not claim that the tools are unavailable and do not describe " +
@@ -600,7 +620,8 @@ export function serializeToolsToPrompt(
 export function parseToolCallsFromText(
   text: string,
   idSeed = "call",
-  requestedTools?: unknown
+  requestedTools?: unknown,
+  options?: { requireCurrentNonce: true }
 ): { content: string; toolCalls: OpenAIToolCall[] | null } {
   const normalizedText = typeof text === "string" ? normalizeDsmlToolCalls(text) : text;
   const requestedToolNames = getRequestedToolNames(requestedTools);
@@ -643,6 +664,17 @@ export function parseToolCallsFromText(
     if (!emittedName) continue;
     // The contract's illustrative `<tool_name>` placeholder is not an invocation.
     if (emittedName === "<tool_name>") continue;
+
+    if (options?.requireCurrentNonce) {
+      if (
+        !nonce ||
+        parsed?._nonce !== nonce ||
+        !requestedToolNames.some(({ original }) => original === emittedName) ||
+        !toRecord(parsed?.arguments)
+      ) {
+        continue;
+      }
+    }
 
     // Nonce binding check (#9343): when the tool prompt embedded a nonce, check
     // that any _nonce present in the JSON body matches. A wrong nonce (present but
@@ -722,13 +754,14 @@ function buildToolReminder(toolPrompt: string): string {
  */
 export function prepareToolMessages(
   bodyObj: Record<string, unknown>,
-  messages: Array<{ role: string; content: unknown }>
+  messages: Array<{ role: string; content: unknown }>,
+  options?: SerializeToolsToPromptOptions
 ): ToolPrepResult {
   const requestedTools = bodyObj.tools;
   const hasTools = Array.isArray(requestedTools) && requestedTools.length > 0;
   if (!hasTools) return { hasTools: false, requestedTools, effectiveMessages: messages };
 
-  const toolPrompt = serializeToolsToPrompt(requestedTools);
+  const toolPrompt = serializeToolsToPrompt(requestedTools, options);
   if (!toolPrompt) return { hasTools: true, requestedTools, effectiveMessages: messages };
 
   const effectiveMessages = [...messages];

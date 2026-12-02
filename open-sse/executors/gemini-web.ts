@@ -8,13 +8,14 @@
  * Auth: Cookie-based (__Secure-1PSID + __Secure-1PSIDTS from gemini.google.com)
  * Method: Playwright browser automation
  *
- * Note: Streaming is pseudo-streaming — waits for full Gemini response then
- * sends as single SSE chunk. Gemini's StreamGenerate endpoint returns complete
- * responses, not chunked streams.
+ * Task Mode captures incremental page text. Completed network or DOM output
+ * supplies the final reply and any validated tool calls.
  */
 
-import { BaseExecutor, type ExecuteInput } from "./base.ts";
-import { buildErrorBody, sanitizeErrorMessage } from "../utils/error.ts";
+import { BaseExecutor, type ExecuteInput, type ExecutorExecuteResult } from "./base.ts";
+import { webConversationHeadStore } from "../../src/lib/db/webConversationHeads.ts";
+import { buildErrorBody, makeExecutorErrorResult, sanitizeErrorMessage } from "../utils/error.ts";
+import { drainAwareFailureStatus, isInstanceDraining } from "../utils/drainStatus.ts";
 import { isMissingBrowserExecutable } from "./browserExecutableCheck.ts";
 import {
   abortStatus,
@@ -22,16 +23,31 @@ import {
   isSelectorFailure,
   resolveResponseTimeoutMs,
 } from "./gemini-web/browserErrors.ts";
-import { getStableLauncher } from "./gemini-web/browserLease.ts";
+import {
+  acquireGeminiBrowser,
+  geminiTaskBrowserLease,
+  getStableLauncher,
+  releaseGeminiBrowser,
+  type GeminiBrowser,
+} from "./gemini-web/browserLease.ts";
 import {
   canReadGeminiDom,
+  GEMINI_STOP_SELECTOR,
   isGeminiSignedOut,
   snapshotGeminiDom,
   waitForGeminiDomReply,
+  waitForGeminiDomReplyWithProgress,
   waitForGeminiPromptSubmitted,
 } from "./gemini-web/domReply.ts";
+import { streamGeminiTask, type GeminiTaskCapture } from "./gemini-web/taskStream.ts";
+import { isGeminiTaskModeActive, selectGeminiTaskMode } from "./gemini-web/taskMode.ts";
+import { loadPatchright } from "../utils/optionalPatchright.ts";
 import { normalizeGeminiCookieInput } from "../utils/geminiCookies.ts";
-import { prepareToolMessages } from "../translator/webTools.ts";
+import {
+  getRequestedToolNames,
+  parseToolCallsFromText,
+  prepareToolMessages,
+} from "../translator/webTools.ts";
 import { buildToolModeResponse } from "./chatgptWebTools.ts";
 import {
   checkGeminiWebUnsupportedControls,
@@ -41,16 +57,42 @@ import {
 } from "./gemini-web/capabilities.ts";
 import {
   describeModeSelectionFailure,
+  isGeminiMenuModeReplaced,
   selectGeminiExtendedThinking,
   selectGeminiModel,
-  isGeminiMenuModeReplaced,
 } from "./gemini-web/modeSelection.ts";
+import { parseWebQuotaNotice } from "../utils/webQuotaNotice.ts";
+import {
+  decodeWebAccountCredentials,
+  INVALID_WEB_ACCOUNT_CREDENTIAL,
+  isLegacySessWebAccountCredential,
+  isWebAccountCredential,
+  requireWebAccountCookie,
+  WEB_ACCOUNT_MIGRATION_MESSAGE,
+} from "../utils/webAccountCredentials.ts";
+import {
+  assertGeminiTaskPageSignedIn,
+  assertWebAccountPageSignedIn,
+  borrowWebAccount,
+  waitForGeminiTaskComposer,
+  WebAccountLoginError,
+} from "../utils/webAccountLogin.ts";
+import { filterWebFunctionCalls, webRecord, type WebTokenUsage } from "../utils/webTurnMetadata.ts";
+import { isGeminiErrorReply, parseGeminiStreamTurn } from "./gemini-web/streamResponse.ts";
+import { buildWebCompletionResponse } from "../utils/webCompletionResponse.ts";
+import {
+  webConversationCaller,
+  WebConversationHeads,
+  webConversationUrl,
+} from "../utils/webConversationHeads.ts";
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
 const GEMINI_URL = "https://gemini.google.com/app";
-/** Response-label fallback when no `model` was requested at all (unchanged since pre-#13381). */
-const DEFAULT_MODEL_ID = "gemini-2.5-pro";
+const DEFAULT_MODEL_ID = "gemini-4-neon";
+const GEMINI_ORIGIN = new URL(GEMINI_URL).origin;
+const GEMINI_THREAD_PATH = /^\/app\/[a-z0-9_-]+\/?$/i;
+const geminiTaskThreads = new WebConversationHeads(webConversationHeadStore("gemini-web-task"));
 
 // Re-exported for backward compatibility: some tests/callers import this classification helper
 // from gemini-web.ts, its original home (#3516). The implementation now lives in
@@ -115,15 +157,8 @@ function flattenGeminiTextContent(content: unknown): string | null {
  * Flatten the OpenAI-style multi-turn `messages[]` into the single plain-text
  * prompt typed into the Gemini web UI (#8371).
  *
- * gemini-web drives a real browser page and captures only the FIRST
- * `StreamGenerate` response, so — unlike claude-web — it has no upstream
- * conversation id to thread across turns. It is therefore a stateless,
- * single-turn provider: the previous code forwarded only the last user message
- * (`messages.filter(m => m.role === "user").pop()`), so follow-up questions
- * lost all prior context ("I am in Berlin" → "What should I wear today?" was
- * answered without Berlin). This implements the issue's accepted fallback (b):
- * flatten the full history into one prompt so the web UI still sees the
- * conversation.
+ * Full history seeds a new Gemini conversation or recovers a branch when the
+ * previous Task conversation cannot be reopened.
  *
  * Single-turn requests with NO system message are preserved byte-for-byte
  * (only the final user message is returned) — the regression guard for the
@@ -259,6 +294,30 @@ export function buildGeminiToolPrompt(
   return parts.join("\n\n");
 }
 
+function geminiConversationMessage(message: {
+  role: string;
+  content?: unknown;
+  tool_calls?: unknown;
+  tool_call_id?: unknown;
+}) {
+  const text = flattenGeminiTextContent(message.content) ?? message.content ?? null;
+  const calls = Array.isArray(message.tool_calls)
+    ? message.tool_calls.map((call) => {
+        if (!call || typeof call !== "object") return null;
+        let args = call.function?.arguments;
+        if (typeof args === "string") {
+          try {
+            args = JSON.parse(args);
+          } catch {
+            /* Keep the original arguments. */
+          }
+        }
+        return { id: call.id, name: call.function?.name, arguments: args };
+      })
+    : [];
+  return { role: message.role, text, calls, tool_call_id: message.tool_call_id };
+}
+
 /**
  * Tool mode: wrap the buffered Gemini response text in the standard OpenAI
  * completion shape, then delegate to the shared `buildToolModeResponse()`
@@ -286,6 +345,18 @@ export async function buildGeminiToolResponse(
     model,
     idSeed: "gwe",
   });
+}
+
+/**
+ * Chromium rejects a `__Host-` cookie that carries a Domain attribute, and one rejected
+ * cookie fails the whole addCookies batch. Bind those to the Gemini origin instead.
+ */
+export function toGeminiBrowserCookies(pairs: Array<{ name: string; value: string }>) {
+  return pairs.map(({ name, value }) =>
+    name.startsWith("__Host-")
+      ? { name, value, url: "https://gemini.google.com", secure: true }
+      : { name, value, domain: ".google.com", path: "/", secure: true }
+  );
 }
 
 /**
@@ -336,29 +407,7 @@ function parseCookies(raw: string): Array<{ name: string; value: string }> {
  * (see #7163).
  */
 export function parseStreamResponse(raw: string): string {
-  const lines = raw.split("\n");
-  let lastText = "";
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line || line === ")]}'" || /^\d+$/.test(line)) continue;
-    if (!line.includes("wrb.fr")) continue;
-    try {
-      const arr = JSON.parse(line);
-      if (!Array.isArray(arr) || !Array.isArray(arr[0]) || arr[0][0] !== "wrb.fr") continue;
-      const payload = arr[0]?.[2];
-      if (typeof payload !== "string") continue;
-      const inner = JSON.parse(payload);
-      // Defensive: check each level before accessing
-      const responseArray = inner?.[4]?.[0]?.[1];
-      if (!Array.isArray(responseArray)) continue;
-      const text = responseArray.filter((c: unknown) => typeof c === "string").join("");
-      if (text) lastText = text;
-    } catch {
-      // Skip unparseable lines
-    }
-  }
-  return lastText;
+  return parseGeminiStreamTurn(raw).text;
 }
 
 function readCredentialString(value: unknown): string {
@@ -420,31 +469,88 @@ export function mergeRotatedGeminiCookies(
   return merged.map(({ name, value }) => `${name}=${value}`).join("; ");
 }
 
-function resolveGeminiWebCookie(credentials: ExecuteInput["credentials"]): string {
+function resolveGeminiWebCookie(
+  credentials: ExecuteInput["credentials"],
+  { allowBare = true, taskMode = false } = {}
+): string {
+  const normalize = (value: string, name = "__Secure-1PSID") =>
+    normalizeGeminiCookieInput(
+      taskMode ? requireWebAccountCookie("gemini-web-task", value) : value,
+      name,
+      { allowBare }
+    );
   const directCookie =
     readCredentialString(credentials?.apiKey) ||
     readCredentialString((credentials as Record<string, unknown> | undefined)?.cookie);
-  if (directCookie) return normalizeGeminiCookieInput(directCookie);
+  if (directCookie) return normalize(directCookie);
 
   const providerSpecificData = credentials?.providerSpecificData;
   const cookie = readProviderSpecificString(providerSpecificData, ["cookie"]);
-  if (cookie) return normalizeGeminiCookieInput(cookie);
+  if (cookie) return normalize(cookie);
 
   const psid = readProviderSpecificString(providerSpecificData, ["__Secure-1PSID"]);
   const psidts = readProviderSpecificString(providerSpecificData, ["__Secure-1PSIDTS"]);
-  return [
-    psid ? normalizeGeminiCookieInput(psid, "__Secure-1PSID") : "",
-    psidts ? normalizeGeminiCookieInput(psidts, "__Secure-1PSIDTS") : "",
-  ]
+  return [psid ? normalize(psid) : "", psidts ? normalize(psidts, "__Secure-1PSIDTS") : ""]
     .filter(Boolean)
     .join("; ");
 }
 
+export function readGeminiBrowserCookies(
+  credentials: ExecuteInput["credentials"],
+  { allowBare = false } = {}
+) {
+  // Quota polling needs an explicitly named auth cookie. Inference also accepts bare PSIDs.
+  try {
+    const cookies = parseCookies(
+      resolveGeminiWebCookie(credentials, { allowBare, taskMode: true }).replace(/^cookie:\s*/i, "")
+    );
+    return cookies.some(({ name }) => name === "__Secure-1PSID")
+      ? toGeminiBrowserCookies(cookies)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/** A cookie-backed Gemini Task auxiliary check uses the inference browser and cookie settings. */
+export async function withGeminiTaskCookiePage<T>(
+  cookies: ReturnType<typeof readGeminiBrowserCookies>,
+  read: (page: import("playwright-core").Page) => Promise<T>
+): Promise<T> {
+  const { resolvePlaywrightProxy } = await import("../services/browserPool.ts");
+  const proxy = await resolvePlaywrightProxy("gemini-web");
+  const { chromium } = await loadPatchright();
+  const browser = await geminiTaskBrowserLease.acquire(getStableLauncher(chromium, "chromium"));
+  try {
+    const context = (await browser.newContext({
+      userAgent: GEMINI_USER_AGENT,
+      locale: "en-US",
+      ...(proxy ? { proxy } : {}),
+    })) as import("playwright-core").BrowserContext;
+    try {
+      await context.addCookies(cookies);
+      return await read(await context.newPage());
+    } finally {
+      await context.close().catch(() => {});
+    }
+  } finally {
+    await geminiTaskBrowserLease.release(browser);
+  }
+}
+
 // ─── Executor ───────────────────────────────────────────────────────────────
 
+export interface GeminiWebExecutorOptions {
+  taskMode?: boolean;
+}
+
 export class GeminiWebExecutor extends BaseExecutor {
-  constructor() {
-    super("gemini-web", { id: "gemini-web", baseUrl: GEMINI_URL });
+  readonly taskMode: boolean;
+
+  constructor(options: GeminiWebExecutorOptions = {}) {
+    const providerId = options.taskMode ? "gemini-web-task" : "gemini-web";
+    super(providerId, { id: providerId, baseUrl: GEMINI_URL });
+    this.taskMode = Boolean(options.taskMode);
   }
 
   /**
@@ -460,7 +566,14 @@ export class GeminiWebExecutor extends BaseExecutor {
     _signal?: AbortSignal
   ): Promise<boolean> {
     try {
-      const cookie = resolveGeminiWebCookie(credentials as unknown as ExecuteInput["credentials"]);
+      if (this.taskMode && isWebAccountCredential(credentials.apiKey)) {
+        decodeWebAccountCredentials(credentials.apiKey);
+        return true;
+      }
+      if (isLegacySessWebAccountCredential(this.provider, credentials.apiKey)) return false;
+      const cookie = resolveGeminiWebCookie(credentials as unknown as ExecuteInput["credentials"], {
+        taskMode: this.taskMode,
+      });
       if (!cookie) return false;
       const pairs = parseCookies(cookie);
       return pairs.some((p) => p.value.length > 0);
@@ -499,14 +612,23 @@ export class GeminiWebExecutor extends BaseExecutor {
     }
   }
 
-  async execute(input: ExecuteInput) {
+  async execute(input: ExecuteInput): Promise<ExecutorExecuteResult> {
+    if (this.taskMode && input.stream) {
+      return streamGeminiTask(input, (turn, capture) => this.executeTurn(turn, capture));
+    }
+    return this.executeTurn(input);
+  }
+
+  private async executeTurn(
+    input: ExecuteInput,
+    capture?: GeminiTaskCapture,
+    canRenew = true
+  ): Promise<ExecutorExecuteResult> {
     const { model, body, stream, credentials, signal, log, onCredentialsRefreshed } = input;
     const requestBody = body as GeminiRequestBody;
 
-    // #9356: forced tool_choice is a guarantee gemini-web's prompt-emulation shim can
-    // never make — no UI control for it exists at all, on any account, so this still
-    // fails fast before the credential check and before Playwright launches. See
-    // ./gemini-web/capabilities.ts.
+    // Ordinary Gemini Web rejects forced choice. Task Mode validates the
+    // completed tool envelope before returning a successful forced-tool turn.
     //
     // `reasoning_effort` (Extended Thinking) is different (#13381 follow-up comment,
     // 2026-09-11): eligible Gemini accounts DO expose a real Extended Thinking toggle
@@ -515,7 +637,8 @@ export class GeminiWebExecutor extends BaseExecutor {
     // via read-back, and only THEN rejected if it cannot be confirmed. See the in-browser
     // step below and ./gemini-web/modeSelection.ts.
     const rawBody = body as Record<string, unknown>;
-    if (isForcingToolChoice(rawBody.tool_choice)) {
+    const forceTool = isForcingToolChoice(rawBody.tool_choice);
+    if (forceTool && !this.taskMode) {
       const violation = checkGeminiWebUnsupportedControls({ tool_choice: rawBody.tool_choice });
       log?.warn?.(
         "GEMINI-WEB",
@@ -538,8 +661,20 @@ export class GeminiWebExecutor extends BaseExecutor {
     }
     const wantsExtendedThinking = requestsThinkingBudget(rawBody.reasoning_effort);
 
-    const cookie = resolveGeminiWebCookie(credentials);
-    if (!cookie) {
+    if (isLegacySessWebAccountCredential(this.provider, credentials.apiKey)) {
+      return makeExecutorErrorResult(401, WEB_ACCOUNT_MIGRATION_MESSAGE, body, GEMINI_URL);
+    }
+    const accountCredential =
+      this.taskMode && isWebAccountCredential(credentials.apiKey) ? credentials.apiKey : undefined;
+    let cookie = "";
+    if (!accountCredential) {
+      try {
+        cookie = resolveGeminiWebCookie(credentials, { taskMode: this.taskMode });
+      } catch {
+        return makeExecutorErrorResult(400, INVALID_WEB_ACCOUNT_CREDENTIAL, body, GEMINI_URL);
+      }
+    }
+    if (!accountCredential && !cookie) {
       return {
         response: new Response(JSON.stringify({ error: "Missing Gemini cookies" }), {
           status: 401,
@@ -552,9 +687,32 @@ export class GeminiWebExecutor extends BaseExecutor {
     }
 
     const messages = requestBody.messages || [];
+    const choice = webRecord(rawBody.tool_choice);
+    const namedTool = webRecord(choice?.function)?.name ?? choice?.name;
+    const requiresName = choice?.type === "function" || choice?.type === "tool";
+    const availableTools =
+      this.taskMode && Array.isArray(rawBody.tools)
+        ? rawBody.tools.filter(
+            (tool) => !namedTool || webRecord(webRecord(tool)?.function)?.name === namedTool
+          )
+        : rawBody.tools;
+    if (
+      forceTool &&
+      this.taskMode &&
+      ((requiresName && (typeof namedTool !== "string" || !namedTool.trim())) ||
+        !getRequestedToolNames(availableTools).length)
+    ) {
+      return makeExecutorErrorResult(
+        400,
+        "Required tool choice has no matching function.",
+        body,
+        GEMINI_URL
+      );
+    }
     const { hasTools, requestedTools, effectiveMessages } = prepareToolMessages(
-      body as Record<string, unknown>,
-      messages
+      { ...rawBody, tools: this.taskMode && rawBody.tool_choice === "none" ? [] : availableTools },
+      messages,
+      this.taskMode ? { externalToolProtocol: true } : undefined
     );
 
     // hasTools === false: flatten the full multi-turn history into the single
@@ -563,9 +721,10 @@ export class GeminiWebExecutor extends BaseExecutor {
     // (#8371). Single-turn requests with no system message stay byte-for-byte
     // identical to the original derivation; a single-turn system message is
     // now prepended instead of silently dropped (#13380).
-    const prompt = hasTools
-      ? buildGeminiToolPrompt(effectiveMessages)
-      : buildGeminiPrompt(messages);
+    const prompt =
+      hasTools || (this.taskMode && messages.some(({ role }) => role === "tool"))
+        ? buildGeminiToolPrompt(effectiveMessages)
+        : buildGeminiPrompt(messages);
 
     // A system-only or unreadable user request must still 400. A system or tool
     // contract makes `prompt` alone an unreliable "no user message" signal.
@@ -599,50 +758,89 @@ export class GeminiWebExecutor extends BaseExecutor {
     // Resolved up front (#13381) — the pre-fix code only read `model` AFTER the
     // response was already captured, purely to stamp it on the reply. It now also
     // drives the in-browser mode-selection step below, before anything is typed.
-    const modelId = model || DEFAULT_MODEL_ID;
+    const modelId = model || (this.taskMode ? DEFAULT_MODEL_ID : "gemini-2.5-pro");
 
-    let browser: any = null;
+    let browser: GeminiBrowser | null = null;
     let context: import("playwright").BrowserContext | null = null;
+    const thread =
+      this.taskMode && credentials.connectionId
+        ? geminiTaskThreads.turn(
+            JSON.stringify([
+              credentials.connectionId,
+              input.conversationId ?? null,
+              modelId,
+              wantsExtendedThinking,
+              webConversationCaller(input.clientHeaders),
+            ]),
+            messages.map(geminiConversationMessage),
+            (index) => ["user", "tool", "system", "developer"].includes(messages[index].role)
+          )
+        : undefined;
+    let resume = thread?.resume;
+    const fallBackToFreshThread = () => this.executeTurn(input, capture, canRenew);
+    let promptSubmitted = false;
     let abortBrowser: (() => void) | null = null;
+    let abortCleanup: Promise<unknown> | undefined;
+    let account: Awaited<ReturnType<typeof borrowWebAccount>> | undefined;
+    let accountPage: import("playwright").Page | undefined;
     try {
       if (signal?.aborted) {
         throw signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
       }
-      const { chromium } = await import("playwright");
-      const launchChromium = getStableLauncher(chromium);
-      const { acquireGeminiBrowser } = await import("./gemini-web/browserLease.ts");
-      browser = await acquireGeminiBrowser(launchChromium);
+      if (accountCredential) {
+        const { resolvePlaywrightProxy } = await import("../services/browserPool.ts");
+        const proxy = await resolvePlaywrightProxy("gemini-web");
+        account = await borrowWebAccount(
+          "gemini-web-task",
+          credentials.connectionId || "",
+          accountCredential,
+          proxy ? { proxy } : {}
+        );
+        signal?.throwIfAborted();
+        accountPage = await account.context.newPage();
+      } else {
+        const { chromium } = this.taskMode ? await loadPatchright() : await import("playwright");
+        const launchChromium = getStableLauncher(chromium, this.taskMode ? "chromium" : undefined);
+        browser = await (this.taskMode ? geminiTaskBrowserLease.acquire : acquireGeminiBrowser)(
+          launchChromium
+        );
+        // #15076: apply the proxy configured for gemini-web (provider/global scope). Resolved per
+        // context so the shared leased browser needs no invalidation when the proxy changes.
+        const { resolvePlaywrightProxy } = await import("../services/browserPool.ts");
+        const proxy = await resolvePlaywrightProxy("gemini-web");
+        const browserContext = (await browser.newContext({
+          userAgent: GEMINI_USER_AGENT,
+          ...(this.taskMode ? { locale: "en-US" } : {}),
+          ...(proxy ? { proxy } : {}),
+        })) as import("playwright").BrowserContext;
+
+        // Parse cookies — strips attributes like Path, Domain, Expires
+        const cookiePairs = parseCookies(cookie);
+        context = browserContext;
+        await browserContext.addCookies(toGeminiBrowserCookies(cookiePairs));
+      }
+      const page = accountPage ?? (await context!.newPage());
+      const signedInBrowser = Boolean(accountPage);
       abortBrowser = () => {
-        void context?.close().catch(() => {});
+        abortCleanup ??= (async () => {
+          if (this.taskMode && promptSubmitted && typeof page.locator === "function") {
+            const stop = page.locator(GEMINI_STOP_SELECTOR).filter({ visible: true }).first();
+            await stop.click({ timeout: 800 }).catch(() => {});
+          }
+          await page.close?.().catch(() => {});
+        })();
       };
       signal?.addEventListener("abort", abortBrowser, { once: true });
-
-      // #15076: apply the proxy configured for gemini-web (provider/global scope). Resolved per
-      // context so the shared leased browser needs no invalidation when the proxy changes.
-      const { resolvePlaywrightProxy } = await import("../services/browserPool.ts");
-      const proxy = await resolvePlaywrightProxy("gemini-web");
-      context = await browser.newContext({
-        userAgent: GEMINI_USER_AGENT,
-        ...(proxy ? { proxy } : {}),
-      });
-
-      // Parse cookies — strips attributes like Path, Domain, Expires
-      const cookiePairs = parseCookies(cookie);
-      await context.addCookies(
-        cookiePairs.map(({ name, value }) => ({
-          name,
-          value,
-          domain: ".google.com",
-          path: "/",
-          secure: true,
-        }))
-      );
-
-      const page = await context.newPage();
+      signal?.throwIfAborted();
 
       // Capture first StreamGenerate response
-      let responseText = "";
+      let streamText = "";
       let captured = false;
+      let capturedRawResponse = "";
+      let nativeCalls: ReturnType<typeof filterWebFunctionCalls> = [];
+      let usage: WebTokenUsage | undefined;
+      let bardErrorCodes: number[] | undefined;
+      const capturedError: { status?: number; retryAfter?: string | null } = {};
       // #19073: remember which endpoints answered while we waited (origin + path only,
       // never the query string), so a "No response" 502 says whether the page posted
       // nowhere, somewhere else, or to StreamGenerate with an unreadable body. Collection
@@ -650,7 +848,6 @@ export class GeminiWebExecutor extends BaseExecutor {
       // fill the cap and make "the page never posted" impossible to read from the list.
       const seenResponseUrls: string[] = [];
       const MAX_SEEN_RESPONSE_URLS = 20;
-      let promptSubmitted = false;
       const responsePromise = new Promise<void>((resolve) => {
         page.on("response", async (resp: any) => {
           try {
@@ -664,41 +861,74 @@ export class GeminiWebExecutor extends BaseExecutor {
               seenResponseUrls.push(bare);
             }
           } catch {} // a non-URL (about:blank, data:) is not worth reporting
-          if (!resp.url().includes("StreamGenerate")) return;
-          if (captured) return;
-          // Resolve even if reading the body throws, so the flow falls through
-          // to the "No response from Gemini" 502 instead of burning the full
-          // wait window.
+          if (captured || !resp.url().includes("StreamGenerate")) return;
+          if (this.taskMode) {
+            const url = URL.parse(resp.url());
+            if (
+              !promptSubmitted ||
+              url?.origin !== GEMINI_ORIGIN ||
+              !url.pathname.endsWith("/StreamGenerate") ||
+              resp.request().method() !== "POST"
+            )
+              return;
+          }
+          // A completed network body takes precedence over rendered text.
           captured = true;
           try {
+            if (
+              (this.taskMode || signedInBrowser) &&
+              (resp.status() === 429 || resp.status() === 401)
+            ) {
+              capturedError.status = resp.status();
+              capturedError.retryAfter = await resp.headerValue("retry-after").catch(() => null);
+              return;
+            }
             const raw = await resp.text();
-            responseText = parseStreamResponse(raw);
+            capturedRawResponse = raw;
+            const turn = parseGeminiStreamTurn(raw, this.taskMode || signedInBrowser);
+            streamText = turn.text;
+            nativeCalls = filterWebFunctionCalls(turn.calls, requestedTools);
+            usage = turn.usage;
+            bardErrorCodes = turn.bardErrorCodes;
           } catch {
             /* ignore */
+          } finally {
+            resolve();
           }
-          resolve();
         });
       });
 
-      await page.goto(GEMINI_URL, { waitUntil: "domcontentloaded", timeout: 20000 });
+      if (resume) {
+        try {
+          await page.goto(resume.url, { waitUntil: "domcontentloaded", timeout: 20000 });
+          if (webConversationUrl(page.url(), GEMINI_ORIGIN, GEMINI_THREAD_PATH) !== resume.url) {
+            resume = undefined;
+          } else {
+            await page.waitForSelector("model-response", { timeout: 5000 });
+          }
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (isBrowserClosedError(error instanceof Error ? error.message : "")) throw error;
+          resume = undefined;
+        }
+      }
+      if (!resume) await page.goto(GEMINI_URL, { waitUntil: "domcontentloaded", timeout: 20000 });
+      if (account) await assertWebAccountPageSignedIn(page, "gemini-web-task");
       if (signal?.aborted) {
         throw signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
       }
       // #13382: the composer selector is the readiness check. A fixed 3s sleep
       // ran even when the editor was already there, and still raced a slow load.
-      await page.waitForSelector(".ql-editor, [contenteditable='true']", { timeout: 10000 });
+      if (this.taskMode) await waitForGeminiTaskComposer(page);
+      else await page.waitForSelector(".ql-editor, [contenteditable='true']", { timeout: 10000 });
 
-      // #13381 (Option B): verify the requested Gemini UI mode is actually active
-      // BEFORE anything is typed. `gemini-3.1-pro` is the mode gemini.google.com/app
-      // already opens to (no interaction attempted); every other advertised model is
-      // switched to and its active-mode indicator is read back — a confirmed match is
-      // required, or the request is rejected instead of silently running the account
-      // default under the requested model's label. See ./gemini-web/modeSelection.ts
-      // for why the selectors involved are UNVALIDATED and why that is safe here.
+      const activeTask = this.taskMode ? await selectGeminiTaskMode(page) : undefined;
+
       // A signed-out page still has a composer, so the readiness check above passes;
       // without this the mode menu's disabled options read as "locked by the plan".
       // The "Sign in" item lives inside the mode menu, so the menu path also reports
-      // `signed_out` once it has opened the menu (live, 2026-11-25).
+      // `signed_out` once it has opened the menu (live, 2026-11-25). Task Mode uses
+      // the borrowed signed-in account and checks it with assertGeminiTaskPageSignedIn().
       const signedOutResult = () => {
         log?.warn?.("GEMINI-WEB", "Rejected request: the Gemini cookie no longer signs in");
         return {
@@ -721,36 +951,44 @@ export class GeminiWebExecutor extends BaseExecutor {
           transformedBody: body,
         };
       };
-      if (await isGeminiSignedOut(page)) return signedOutResult();
+      if (!this.taskMode && (await isGeminiSignedOut(page))) {
+        if (resume) return fallBackToFreshThread();
+        return signedOutResult();
+      }
 
-      if (model) {
-        const modelSelection = await selectGeminiModel(page, modelId);
-        if (!modelSelection.confirmed && modelSelection.reason === "signed_out") {
-          return signedOutResult();
-        }
-        if (!modelSelection.confirmed) {
-          log?.warn?.(
-            "GEMINI-WEB",
-            `Rejected request: could not confirm Gemini UI mode for "${modelId}" ` +
-              `(${modelSelection.reason})`
-          );
-          return {
-            response: new Response(
-              JSON.stringify(
-                buildErrorBody(
-                  400,
-                  describeModeSelectionFailure(modelId, modelSelection.reason),
-                  null,
-                  { type: "invalid_request_error", code: GEMINI_WEB_UNSUPPORTED_CONTROL_CODE }
-                )
-              ),
-              { status: 400, headers: { "Content-Type": "application/json" } }
+      // Verify the requested model after selecting Task Mode, before typing the prompt.
+      const modelSelection = await selectGeminiModel(page, modelId, undefined, this.taskMode);
+      signal?.throwIfAborted();
+      if (!modelSelection.confirmed) {
+        if (this.taskMode) await assertGeminiTaskPageSignedIn(page);
+        if (resume) return fallBackToFreshThread(); // The previous head was already consumed.
+        if (modelSelection.reason === "signed_out") return signedOutResult();
+        const locked = modelSelection.reason === "mode_locked";
+        const status = locked ? 429 : 400;
+        const message = locked
+          ? `Gemini Web model "${modelId}" is locked for this account`
+          : describeModeSelectionFailure(modelId, modelSelection.reason);
+        log?.warn?.("GEMINI-WEB", message);
+        return {
+          response: new Response(
+            JSON.stringify(
+              buildErrorBody(status, message, null, {
+                type: locked ? "rate_limit_error" : "invalid_request_error",
+                code: locked ? "locked_model" : GEMINI_WEB_UNSUPPORTED_CONTROL_CODE,
+              })
             ),
-            url: GEMINI_URL,
-            headers: {},
-            transformedBody: body,
-          };
-        }
+            {
+              status,
+              headers: {
+                "Content-Type": "application/json",
+                ...(locked ? { "X-Omni-Fallback-Hint": "model_lockout" } : {}),
+              },
+            }
+          ),
+          url: GEMINI_URL,
+          headers: {},
+          transformedBody: body,
+        };
       }
 
       // Extended Thinking (#13381 follow-up, 2026-09-11): same detect-and-verify,
@@ -759,6 +997,7 @@ export class GeminiWebExecutor extends BaseExecutor {
       if (wantsExtendedThinking) {
         const thinkingSelection = await selectGeminiExtendedThinking(page);
         if (!thinkingSelection.confirmed) {
+          if (resume) return fallBackToFreshThread();
           log?.warn?.(
             "GEMINI-WEB",
             `Rejected request: could not confirm Extended Thinking is available ` +
@@ -783,25 +1022,52 @@ export class GeminiWebExecutor extends BaseExecutor {
         }
       }
 
-      // Type and send message. The composer is re-rendered shortly after load
-      // (#21116), so a handle taken too early can be detached by the time it is
-      // clicked: re-query and retry instead of failing the request.
-      for (let attempt = 1; ; attempt++) {
-        const inputEl = await page.waitForSelector(".ql-editor, [contenteditable='true']", {
-          timeout: 10000,
-        });
+      // Type and send message
+      const inputEl = this.taskMode
+        ? await waitForGeminiTaskComposer(page)
+        : await page.waitForSelector(".ql-editor, [contenteditable='true']", { timeout: 10000 });
+      const taskInactive =
+        this.taskMode && (!resume || activeTask) && !(await isGeminiTaskModeActive(activeTask));
+      if (this.taskMode) await assertGeminiTaskPageSignedIn(page);
+      if (taskInactive) {
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
+        }
+        if (resume) return fallBackToFreshThread();
+        const response = new Response(
+          JSON.stringify(
+            buildErrorBody(400, "Gemini Web could not confirm that Task Mode is active", null, {
+              type: "invalid_request_error",
+              code: GEMINI_WEB_UNSUPPORTED_CONTROL_CODE,
+            })
+          ),
+          { status: 400, headers: { "Content-Type": "application/json" } }
+        );
+        return { response, url: GEMINI_URL, headers: {}, transformedBody: body };
+      }
+      // The composer is re-rendered shortly after load (#21116), so a handle taken
+      // too early can be detached by the time it is clicked: re-query and retry.
+      for (let attempt = 1, composer = inputEl; ; attempt++) {
         try {
-          await inputEl.click();
+          await composer.click();
           break;
         } catch (clickError) {
           const msg = clickError instanceof Error ? clickError.message : String(clickError);
           if (attempt >= 3 || !/not attached|detached/i.test(msg)) throw clickError;
           await page.waitForTimeout(500);
+          composer = this.taskMode
+            ? await waitForGeminiTaskComposer(page)
+            : await page.waitForSelector(".ql-editor, [contenteditable='true']", {
+                timeout: 10000,
+              });
         }
       }
-      // #21116: remember how many prompts/answers the page already shows, so the
-      // DOM fallback below only accepts an answer to THIS prompt.
-      const domBaseline = canReadGeminiDom(page) ? await snapshotGeminiDom(page) : null;
+      // #21116: remember how many prompts the page already shows, so a dropped Enter
+      // can be detected below.
+      // Upstream's #21116 DOM baseline (prompt-submitted re-Enter + rendered-reply read)
+      // is chat-mode only: task mode has its own reply reader and composer flow.
+      const domBaseline =
+        !this.taskMode && canReadGeminiDom(page) ? await snapshotGeminiDom(page) : null;
       // insertText() dispatches a DOM `input` event atomically instead of a
       // per-character keydown/keypress/keyup sequence (#13380) — an embedded
       // `\n` in `prompt` (produced by the multi-turn transcript format above,
@@ -809,21 +1075,36 @@ export class GeminiWebExecutor extends BaseExecutor {
       // composer's Enter-submits-the-message handler before this function's
       // own explicit Enter below. It also removes the fixed 10ms/char typing
       // cost that made long prompts race the 30s response-wait timeout.
-      await page.keyboard.insertText(prompt);
+      const pendingMessages = resume ? effectiveMessages.slice(resume.consumed) : undefined;
+      const turnPrompt = pendingMessages
+        ? hasTools || pendingMessages.some(({ role }) => role === "tool")
+          ? buildGeminiToolPrompt(pendingMessages)
+          : buildGeminiPrompt(pendingMessages)
+        : prompt;
+      const browserPrompt = hasTools
+        ? turnPrompt +
+          "\n\nWhen making a tool call, put the entire <tool> block, including its tags, " +
+          "inside a fenced text code block so it is rendered literally." +
+          (forceTool
+            ? " You must make a call to one of the listed functions before answering."
+            : "") +
+          (rawBody.parallel_tool_calls === false && this.taskMode
+            ? " Make at most one call in this turn."
+            : "")
+        : turnPrompt;
+      await page.keyboard.insertText(browserPrompt);
       await page.waitForTimeout(300);
+      const previousReplyCount = await page
+        .evaluate?.(() => document.querySelectorAll("model-response").length)
+        .catch(() => undefined);
       promptSubmitted = true;
       await page.keyboard.press("Enter");
-
-      const responseTimeoutMs = resolveResponseTimeoutMs(modelId);
-      let domReplyText = "";
-      let domWaitDone = false;
-      let domPromise: Promise<void> = new Promise<void>(() => {});
       if (domBaseline) {
         // #21116: an Enter pressed while the composer was still settling is dropped
         // silently. Confirm a new user-query appeared; press Enter once more if not.
         // A StreamGenerate answer already proves the prompt went out: never press
         // Enter again on top of it (that would send the prompt a second time).
-        const networkAnswered = () => Boolean(responseText);
+        const networkAnswered = () => Boolean(captured || streamText || nativeCalls.length);
         const submitted = await waitForGeminiPromptSubmitted(
           page,
           domBaseline.queries,
@@ -835,33 +1116,182 @@ export class GeminiWebExecutor extends BaseExecutor {
           await page.keyboard.press("Enter");
           await waitForGeminiPromptSubmitted(page, domBaseline.queries, 5000, 250, networkAnswered);
         }
-        // Read the answer from the rendered page as well: some accounts no longer
-        // receive it through a StreamGenerate response (geminiweb-pa processSession).
-        domPromise = waitForGeminiDomReply(page, {
-          baselineResponses: domBaseline.responses,
-          timeoutMs: responseTimeoutMs,
-          isCancelled: () => domWaitDone,
-        }).then((text) => {
-          domReplyText = text;
-          // An empty result (timeout) must not win the race against StreamGenerate.
-          if (!text) return new Promise<void>(() => {});
-        });
       }
-      // StreamGenerate wins only when it produced text; a captured-but-unreadable
-      // body keeps waiting for the DOM answer instead of failing early.
-      const streamPromise = responsePromise.then(() =>
-        responseText || !domBaseline ? undefined : new Promise<void>(() => {})
-      );
-      await Promise.race([streamPromise, domPromise, page.waitForTimeout(responseTimeoutMs)]);
-      domWaitDone = true;
-      // Fix the answer now: a StreamGenerate body read still in flight could otherwise
-      // overwrite it (e.g. with "") while persistRotatedCookies() is awaited below.
-      const answerText = responseText || domReplyText;
+
+      let captureFinished = false;
+      const deadline = page
+        .waitForTimeout(resolveResponseTimeoutMs(modelId, process.env, this.taskMode))
+        .then(() => "");
+      const domReply =
+        typeof previousReplyCount !== "number"
+          ? undefined
+          : waitForGeminiDomReplyWithProgress(
+              page,
+              previousReplyCount,
+              hasTools,
+              () => captureFinished,
+              hasTools ? undefined : capture?.observe
+            );
+      // #21116 (upstream): some accounts never get a StreamGenerate answer; read the
+      // rendered reply relative to the pre-submit DOM baseline as well. An empty result
+      // (timeout) never wins the race.
+      const baselineDomReply =
+        domBaseline && !this.taskMode
+          ? waitForGeminiDomReply(page, {
+              baselineResponses: domBaseline.responses,
+              timeoutMs: resolveResponseTimeoutMs(modelId, process.env, this.taskMode),
+              isCancelled: () => captureFinished,
+            }).then((text) => text || new Promise<string>(() => {}))
+          : undefined;
+      let responseText: string;
+      try {
+        const sources = [
+          responsePromise.then(
+            () =>
+              streamText ||
+              (nativeCalls.length || capturedError.status || bardErrorCodes
+                ? ""
+                : (domReply ?? baselineDomReply)) ||
+              ""
+          ),
+          deadline,
+        ];
+        if (domReply) sources.push(domReply);
+        if (baselineDomReply) sources.push(baselineDomReply);
+        const firstReply = await Promise.race(sources);
+        if (firstReply && captured && !streamText && !nativeCalls.length) {
+          // StreamGenerate was observed but its body may still be downloading.
+          await Promise.race([responsePromise, deadline]);
+        }
+        responseText = streamText || firstReply;
+        if (capture?.text && !responseText.startsWith(capture.text) && domReply) {
+          const rendered = await Promise.race([domReply, deadline]);
+          if (rendered.startsWith(capture.text)) responseText = rendered;
+        }
+      } finally {
+        captureFinished = true;
+      }
       if (signal?.aborted) {
         throw signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
       }
 
-      if (!answerText) {
+      if (capturedError.status) {
+        if (capturedError.status === 401) account?.invalidate();
+        const message =
+          capturedError.status === 429
+            ? "Gemini Web rate limit reached"
+            : "The Gemini account session expired. Sign in again on this connection.";
+        return makeExecutorErrorResult(
+          capturedError.status,
+          message,
+          body,
+          GEMINI_URL,
+          capturedError.retryAfter ? { "Retry-After": capturedError.retryAfter } : undefined
+        );
+      }
+      // Gemini answered with an error block or a canned error reply instead of an answer.
+      // The prompt was already submitted, so do not resubmit it here; a distinct 502 lets
+      // combo fallback decide.
+      if (
+        !nativeCalls.length &&
+        ((bardErrorCodes && !streamText) || isGeminiErrorReply(responseText))
+      ) {
+        const message = bardErrorCodes
+          ? `Gemini Web returned an error (BardErrorInfo code [${bardErrorCodes.join(", ")}]). ` +
+            "This usually means an expired session, a rate limit, a context limit or a bot check."
+          : `Gemini Web replied with an error message instead of an answer: ${responseText.trim()}`;
+        log?.warn?.("GEMINI-WEB", message);
+        return {
+          response: new Response(
+            JSON.stringify(
+              buildErrorBody(502, message, null, {
+                type: "upstream_error",
+                code: bardErrorCodes ? "gemini_web_bard_error" : "gemini_web_error_reply",
+              })
+            ),
+            { status: 502, headers: { "Content-Type": "application/json" } }
+          ),
+          url: GEMINI_URL,
+          headers: {},
+          transformedBody: body,
+        };
+      }
+      if (!responseText && !nativeCalls.length) {
+        // Task 1(a): Check DOM notices and StreamGenerate error payloads for rate-limit / quota states
+        let domNoticeText = "";
+        if (typeof page.locator === "function") {
+          try {
+            domNoticeText = await page
+              .locator(
+                '[role="alert"], [role="status"], [data-testid*="error"], .banner, .error-message, mat-snack-bar-container'
+              )
+              .evaluateAll((nodes: any[]) =>
+                nodes
+                  .filter((node) => !node.closest("[data-message-author-role]"))
+                  .map((node) => (node.innerText || node.textContent || "").trim())
+                  .filter(Boolean)
+                  .join("\n")
+              );
+          } catch {
+            /* ignore DOM evaluation errors */
+          }
+        }
+
+        const quotaFromDom = parseWebQuotaNotice(domNoticeText);
+        const quotaFromStream = capturedRawResponse
+          ? parseWebQuotaNotice(capturedRawResponse)
+          : { status: "unknown" as const };
+        const quotaState = quotaFromDom.status !== "unknown" ? quotaFromDom : quotaFromStream;
+
+        if (quotaState.status === "exhausted") {
+          log?.warn?.(
+            "GEMINI-WEB",
+            `Rate limit / quota exhausted detected: ${quotaState.matchedText}`
+          );
+          return {
+            response: new Response(
+              JSON.stringify(
+                buildErrorBody(
+                  429,
+                  `Gemini Web rate limit reached: ${quotaState.matchedText || "quota exhausted"}`,
+                  null,
+                  { type: "rate_limit_error", code: "rate_limit_exceeded" }
+                )
+              ),
+              {
+                status: 429,
+                headers: {
+                  "Content-Type": "application/json",
+                  ...(quotaState.retryAfterMs
+                    ? { "Retry-After": String(Math.ceil(quotaState.retryAfterMs / 1000)) }
+                    : {}),
+                },
+              }
+            ),
+            url: GEMINI_URL,
+            headers: {},
+            transformedBody: body,
+          };
+        }
+
+        if (quotaState.status === "needs_login") {
+          log?.warn?.("GEMINI-WEB", "Sign-in required surface detected on Gemini Web");
+          return {
+            response: new Response(
+              JSON.stringify(
+                buildErrorBody(401, "Gemini Web session has expired or requires sign-in", null, {
+                  type: "authentication_error",
+                  code: "session_expired",
+                })
+              ),
+              { status: 401, headers: { "Content-Type": "application/json" } }
+            ),
+            url: GEMINI_URL,
+            headers: {},
+            transformedBody: body,
+          };
+        }
+
         return {
           response: new Response(
             JSON.stringify({
@@ -882,12 +1312,24 @@ export class GeminiWebExecutor extends BaseExecutor {
         };
       }
 
-      await this.persistRotatedCookies(context, cookie, credentials, onCredentialsRefreshed, log);
+      if (capture?.text && !responseText.startsWith(capture.text)) {
+        return makeExecutorErrorResult(
+          502,
+          "Gemini replaced text already sent in this stream.",
+          body,
+          GEMINI_URL
+        );
+      }
+
+      if (context) {
+        await this.persistRotatedCookies(context, cookie, credentials, onCredentialsRefreshed, log);
+      }
 
       // Under heavy demand Gemini answers with another model and switches the menu to
       // it (#20842). Only a confirmed switch (the requested option is listed and no
-      // longer checked) discards the answer; an unreadable menu keeps it.
-      if (model && (await isGeminiMenuModeReplaced(page, modelId))) {
+      // longer checked) discards the answer; an unreadable menu keeps it. Task Mode
+      // may already have streamed text, so it keeps the answer.
+      if (model && !this.taskMode && (await isGeminiMenuModeReplaced(page, modelId))) {
         log?.warn?.("GEMINI-WEB", `"${modelId}" was replaced by Gemini (high demand)`);
         return {
           response: new Response(
@@ -914,11 +1356,64 @@ export class GeminiWebExecutor extends BaseExecutor {
         };
       }
 
+      const completionId = capture?.id ?? `chatcmpl-${crypto.randomUUID()}`;
+      const parsed = hasTools
+        ? parseToolCallsFromText(
+            responseText,
+            completionId,
+            requestedTools,
+            this.taskMode ? { requireCurrentNonce: true } : undefined
+          )
+        : { content: responseText, toolCalls: null };
+      const calls = nativeCalls.length ? nativeCalls : parsed.toolCalls;
+      const toolCalls =
+        this.taskMode && rawBody.parallel_tool_calls === false ? calls?.slice(0, 1) : calls;
+      if (forceTool && !toolCalls?.length) {
+        return makeExecutorErrorResult(
+          422,
+          "Gemini Task did not return the required function call.",
+          body,
+          GEMINI_URL
+        );
+      }
+      if (thread) {
+        const url = webConversationUrl(page.url(), GEMINI_ORIGIN, GEMINI_THREAD_PATH);
+        if (url && (!resume || resume.url === url)) {
+          thread.remember(
+            url,
+            geminiConversationMessage({
+              role: "assistant",
+              content: toolCalls?.length ? null : parsed.content,
+              tool_calls: toolCalls,
+            })
+          );
+        }
+      }
+
+      if (signedInBrowser || this.taskMode) {
+        const response = buildWebCompletionResponse(
+          modelId,
+          {
+            text: nativeCalls.length ? responseText : parsed.content,
+            toolCalls: toolCalls ?? undefined,
+            usage,
+          },
+          Boolean(stream),
+          {
+            id: completionId,
+            created: capture?.created,
+            parseTextTools: false,
+            streamedText: capture?.text,
+          }
+        );
+        return { response, url: GEMINI_URL, headers: {}, transformedBody: body };
+      }
+
       if (hasTools) {
         const cid = `chatcmpl-gwe-${crypto.randomUUID().slice(0, 12)}`;
         const created = Math.floor(Date.now() / 1000);
         const toolResponse = await buildGeminiToolResponse(
-          answerText,
+          responseText,
           requestedTools,
           Boolean(stream),
           modelId,
@@ -937,7 +1432,7 @@ export class GeminiWebExecutor extends BaseExecutor {
             start(controller) {
               controller.enqueue(
                 encoder.encode(
-                  `data: ${JSON.stringify(formatStreamChunk(answerText, modelId))}\n\n`
+                  `data: ${JSON.stringify(formatStreamChunk(responseText, modelId))}\n\n`
                 )
               );
               controller.enqueue(
@@ -967,7 +1462,7 @@ export class GeminiWebExecutor extends BaseExecutor {
       }
 
       return {
-        response: new Response(JSON.stringify(formatChatCompletion(answerText, modelId)), {
+        response: new Response(JSON.stringify(formatChatCompletion(responseText, modelId)), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
@@ -976,6 +1471,22 @@ export class GeminiWebExecutor extends BaseExecutor {
         transformedBody: body,
       };
     } catch (error) {
+      if (error instanceof WebAccountLoginError) {
+        account?.invalidate();
+        if (account && canRenew && !promptSubmitted && !signal?.aborted) {
+          await accountPage?.close().catch(() => {});
+          await account.release();
+          return this.executeTurn(input, capture, false);
+        }
+        const response = Response.json(
+          buildErrorBody(401, error.message, null, {
+            type: "authentication_error",
+            code: error.code,
+          }),
+          { status: 401 }
+        );
+        return { response, url: GEMINI_URL, headers: {}, transformedBody: body };
+      }
       const rawMessage = error instanceof Error ? error.message : "Unknown error";
       // #3516: a missing Playwright browser is a host/config problem, not a transient upstream
       // fault. Surface an actionable error and tag it with the connection-cooldown hint so
@@ -986,8 +1497,11 @@ export class GeminiWebExecutor extends BaseExecutor {
           response: new Response(
             JSON.stringify({
               error:
-                "Gemini Web requires the Playwright Chromium browser, which is not installed. " +
-                "Run `npx playwright install chromium` on the host (or rebuild the Docker image with browsers).",
+                (this.taskMode
+                  ? "Gemini Task requires Chromium. Run `npx patchright install chromium --no-shell` "
+                  : "Gemini Web requires the Playwright Chromium browser, which is not installed. " +
+                    "Run `npx playwright install chromium` ") +
+                "on the host (or rebuild the Docker image with browsers).",
             }),
             {
               status: 503,
@@ -1006,11 +1520,13 @@ export class GeminiWebExecutor extends BaseExecutor {
       // the page DOM does not match expectations (e.g. Gemini changed their UI or
       // the session is so expired it lands on a different page). Return 400 so the
       // account-fallback system does NOT retry this request as a transient 5xx.
-      const abortedStatus = abortStatus(signal);
-      if (abortedStatus || isBrowserClosedError(rawMessage)) {
+      const abortedStatus = abortStatus(signal ?? undefined);
+      const shutdownAbort =
+        error instanceof DOMException && error.name === "AbortError" && isInstanceDraining();
+      if (abortedStatus || shutdownAbort || isBrowserClosedError(rawMessage)) {
         return {
           response: new Response(JSON.stringify({ error: sanitizeErrorMessage(rawMessage) }), {
-            status: abortedStatus ?? 502,
+            status: abortedStatus ?? drainAwareFailureStatus(502),
             headers: { "Content-Type": "application/json" },
           }),
           url: GEMINI_URL,
@@ -1044,6 +1560,9 @@ export class GeminiWebExecutor extends BaseExecutor {
       };
     } finally {
       if (abortBrowser) signal?.removeEventListener("abort", abortBrowser);
+      await abortCleanup?.catch(() => {});
+      await accountPage?.close().catch(() => {});
+      await account?.release();
       // #13382: close this request's context. The Chromium process stays
       // warm until it has been idle.
       try {
@@ -1052,8 +1571,7 @@ export class GeminiWebExecutor extends BaseExecutor {
         /* ignore close errors */
       }
       if (browser) {
-        const { releaseGeminiBrowser } = await import("./gemini-web/browserLease.ts");
-        await releaseGeminiBrowser(browser);
+        await (this.taskMode ? geminiTaskBrowserLease.release : releaseGeminiBrowser)(browser);
       }
     }
   }

@@ -323,6 +323,8 @@ const nextConfig = {
     // type"; externalizing it keeps the require at runtime (like better-sqlite3).
     // See issue #3066.
     "sqlite-vec",
+    "patchright",
+    "patchright-core",
     "node-machine-id",
     "keytar",
     "wreq-js",

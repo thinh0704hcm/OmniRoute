@@ -330,6 +330,11 @@
       "configSource": "<custom-config>",
       "provider": "gemini-web"
     },
+    "gemini-web-task": {
+      "className": "GeminiWebExecutor",
+      "configSource": "<custom-config>",
+      "provider": "gemini-web-task"
+    },
     "ghe-copilot": {
       "className": "GheCopilotExecutor",
       "configSource": "<custom-config>",
@@ -379,6 +384,11 @@
       "className": "GeminiWebExecutor",
       "configSource": "<custom-config>",
       "provider": "gemini-web"
+    },
+    "gweb-task": {
+      "className": "GeminiWebExecutor",
+      "configSource": "<custom-config>",
+      "provider": "gemini-web-task"
     },
     "ha": {
       "className": "HyperAgentExecutor",
@@ -731,6 +741,6 @@
       "provider": "zai-web"
     }
   },
-  "keyCount": 146,
+  "keyCount": 148,
   "sharedInstances": []
 }

@@ -1,3 +1,5 @@
+import { requireWebAccountCookie } from "../../utils/webAccountCredentials.ts";
+
 export type ChatGptWebCodexSecrets = {
   cookie?: string;
   storageState?: Record<string, unknown>;
@@ -8,7 +10,7 @@ export type ChatGptWebCodexSecrets = {
 const VERSION = 2;
 
 function normalizedCookie(value: string): string {
-  return value.trim().replace(/^cookie\s*:\s*/i, "");
+  return requireWebAccountCookie("chatgpt-web-codex", value).replace(/^cookie\s*:\s*/i, "");
 }
 
 export function encodeChatGptWebCodexSecrets(secrets: ChatGptWebCodexSecrets): string {
@@ -25,10 +27,16 @@ export function encodeChatGptWebCodexSecrets(secrets: ChatGptWebCodexSecrets): s
 }
 
 export function decodeChatGptWebCodexSecrets(value: string): ChatGptWebCodexSecrets {
-  const trimmed = value.trim();
-  if (!trimmed) throw new Error("ChatGPT Web (Codex) credentials are missing");
+  const trimmed = requireWebAccountCookie("chatgpt-web-codex", value);
   try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const parsed = JSON.parse(trimmed) as Record<string, unknown> | null;
+    if (Array.isArray(parsed?.cookies) && Array.isArray(parsed.origins)) {
+      return {
+        storageState: { cookies: parsed.cookies, origins: parsed.origins },
+        requiresBrowserVerification: true,
+      };
+    }
+    if (!parsed) return { cookie: normalizedCookie(trimmed) };
     if (
       parsed.version === VERSION &&
       parsed.storageState &&

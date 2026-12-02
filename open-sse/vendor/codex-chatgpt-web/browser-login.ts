@@ -1,9 +1,4 @@
-import {
-  releasePersistentChatGptPage,
-  openChatGptContext,
-  openChatGptPage,
-  usePersistentCdpProfile,
-} from "./persistent-cdp-context";
+import { openChatGptContext, usePersistentCdpProfile } from "./persistent-cdp-context";
 /* Adapted from miuuyy/codex-chatgpt-web commit 09877fa21ffdbf20979623ef501046fc02a750d7 (MIT). */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -11,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Browser, BrowserContext, BrowserContextOptions, Page } from "playwright-core";
 import { loadPlaywrightCore } from "../../utils/optionalPlaywrightCore.ts";
-import { cdpConnectOptions } from "./cdp-auth";
+import { openManagedChatGptBrowser } from "./browser-runtime";
 import type { AppConfig } from "./config";
 import { atomicWriteFile } from "./config";
 import {
@@ -21,7 +16,13 @@ import {
   CHATGPT_TEMPORARY_CHAT_URL,
   detectChatGptAccountCapabilities,
 } from "./chatgpt-session";
+import { readChatGptCodexPicker, type CodexWebPickerModel } from "./codex-picker";
+import { ChatGptWebAdapterError } from "./adapters/chatgpt-web/adapter-error";
 import type { ChatGptWebAccountCapabilities } from "./chatgpt-web-models";
+
+export type CodexWebBrowserCapabilities = ChatGptWebAccountCapabilities & {
+  codexWebModels?: CodexWebPickerModel[];
+};
 
 export interface BrowserLoginResult {
   storageStatePath: string;
@@ -36,17 +37,20 @@ export type BrowserLoginConfig = Pick<
 > & {
   chromeExecutablePath?: string;
   cdpEndpoint?: string;
+  regularChat?: boolean;
 };
 
 interface LoginVerificationMarker {
   version: 1;
   authenticated: true;
   verifiedAt: string;
+  capabilityProbeVersion?: number;
   solAvailable?: boolean;
   proAvailable?: boolean;
   cookieFingerprint?: string;
   storageStateFingerprint?: string;
   pendingBrowserVerification?: boolean;
+  codexWebModels?: CodexWebPickerModel[];
 }
 
 /**
@@ -74,9 +78,11 @@ export function loginVerificationMarkerPath(storageStatePath: string): string {
   return `${storageStatePath}.verified.json`;
 }
 
+const CAPABILITY_PROBE_VERSION = 3;
+
 export function writeVerificationMarker(
   storageStatePath: string,
-  capabilities: ChatGptWebAccountCapabilities
+  capabilities: CodexWebBrowserCapabilities
 ): void {
   let previous: Partial<LoginVerificationMarker> = {};
   try {
@@ -98,6 +104,7 @@ export function writeVerificationMarker(
     authenticated: true,
     verifiedAt: new Date().toISOString(),
     ...capabilities,
+    capabilityProbeVersion: CAPABILITY_PROBE_VERSION,
     ...(previous.cookieFingerprint ? { cookieFingerprint: previous.cookieFingerprint } : {}),
     ...(storageStateFingerprint ? { storageStateFingerprint } : {}),
     pendingBrowserVerification: false,
@@ -105,22 +112,15 @@ export function writeVerificationMarker(
   atomicWriteFile(loginVerificationMarkerPath(storageStatePath), `${JSON.stringify(marker)}\n`);
 }
 
-async function inspectStoredState(
-  config: BrowserLoginConfig,
-  storageState: NonNullable<BrowserContextOptions["storageState"]>
-): Promise<ChatGptWebAccountCapabilities & { url: string }> {
-  if (!config.cdpEndpoint && !config.chromeExecutablePath) {
-    throw new Error("ChatGPT browser verification requires Chrome or a CDP endpoint");
-  }
-  const { chromium } = await loadPlaywrightCore();
-  const verifierBrowser = config.cdpEndpoint
-    ? await chromium.connectOverCDP(config.cdpEndpoint, cdpConnectOptions())
-    : await chromium.launch({
-        executablePath: config.chromeExecutablePath,
-        headless: !config.headed,
-        ignoreDefaultArgs: ["--password-store=basic", "--use-mock-keychain"],
-        args: ["--no-first-run", "--no-default-browser-check"],
-      });
+export async function withStoredChatGptBrowserPage<T>(
+  config: Pick<BrowserLoginConfig, "chromeExecutablePath" | "cdpEndpoint" | "headed">,
+  storageState: NonNullable<BrowserContextOptions["storageState"]>,
+  read: (page: Page) => Promise<T>
+): Promise<T> {
+  const verifierBrowser = await openManagedChatGptBrowser(config, {
+    ignoreDefaultArgs: ["--password-store=basic", "--use-mock-keychain"],
+    args: ["--no-first-run", "--no-default-browser-check"],
+  });
   try {
     const persistent = usePersistentCdpProfile(config.cdpEndpoint);
     const { context: verifierContext, owned: ownsVerifierContext } = persistent
@@ -132,26 +132,10 @@ async function inspectStoredState(
         );
     let verifierPage: Page | undefined;
     try {
-      verifierPage = await openChatGptPage(verifierContext, persistent);
-      if (verifierPage.url() !== CHATGPT_TEMPORARY_CHAT_URL) {
-        await verifierPage.goto(CHATGPT_TEMPORARY_CHAT_URL, {
-          waitUntil: "load",
-          timeout: 60_000,
-        });
-      }
-      if (persistent) await verifierPage.bringToFront();
-      console.info("[ChatGPT validation] document loaded");
-      await verifierPage
-        .locator(CHATGPT_COMPOSER_SELECTOR)
-        .first()
-        .waitFor({ state: "visible", timeout: 60_000 });
-      console.info("[ChatGPT validation] composer visible");
-      await assertAuthenticatedChatGptPage(verifierPage);
-      await assertTemporaryChatPage(verifierPage);
-      return { ...(await detectChatGptAccountCapabilities(verifierPage)), url: verifierPage.url() };
+      verifierPage = await verifierContext.newPage();
+      return await read(verifierPage);
     } finally {
-      if (persistent && verifierPage) releasePersistentChatGptPage(verifierPage);
-      else if (ownsVerifierContext) await verifierContext.close();
+      if (ownsVerifierContext) await verifierContext.close();
       else await verifierPage?.close().catch(() => {});
     }
   } finally {
@@ -159,9 +143,87 @@ async function inspectStoredState(
   }
 }
 
+export async function readSignedInCodexPicker(page: Page): Promise<CodexWebPickerModel[]> {
+  const url = URL.parse(page.url());
+  const firstParty = url?.origin === "https://chatgpt.com";
+  if (
+    firstParty &&
+    ((await page
+      .locator('#challenge-stage, iframe[src^="https://challenges.cloudflare.com/"]')
+      .filter({ visible: true })
+      .count()) > 0 ||
+      /^just a moment\b/i.test(await page.title()))
+  ) {
+    throw new ChatGptWebAdapterError(
+      "ChatGPT requires a browser security check. No sign-in was attempted.",
+      {
+        status: 403,
+        errorType: "authentication_error",
+        code: "chatgpt_browser_challenge",
+        retryable: false,
+      }
+    );
+  }
+  if (
+    !firstParty ||
+    /\/(?:auth\/)?(?:login|log-in|signup)(?:\/|$)/i.test(url.pathname) ||
+    (await page
+      .locator('[data-testid*="login-button"], a[href*="/auth/login"]')
+      .filter({ visible: true })
+      .count()) > 0 ||
+    !(await page.context().cookies("https://chatgpt.com")).some(
+      ({ name, value }) => value && /^__Secure-next-auth\.session-token(?:\.\d+)?$/.test(name)
+    )
+  ) {
+    throw new ChatGptWebAdapterError(
+      "ChatGPT is signed out; paste a fresh cookie or use account sign-in",
+      {
+        status: 401,
+        errorType: "authentication_error",
+        code: "chatgpt_web_signed_out",
+        retryable: false,
+      }
+    );
+  }
+  return readChatGptCodexPicker(page);
+}
+
+async function inspectStoredState(
+  config: BrowserLoginConfig,
+  storageState: NonNullable<BrowserContextOptions["storageState"]>
+): Promise<CodexWebBrowserCapabilities & { url: string }> {
+  return withStoredChatGptBrowserPage(config, storageState, async (verifierPage) => {
+    const target = config.regularChat ? "https://chatgpt.com/" : CHATGPT_TEMPORARY_CHAT_URL;
+    if (verifierPage.url() !== target) {
+      await verifierPage.goto(target, {
+        waitUntil: "load",
+        timeout: 60_000,
+      });
+    }
+    console.info("[ChatGPT validation] document loaded");
+    if (config.regularChat) {
+      const codexWebModels = await readSignedInCodexPicker(verifierPage);
+      await assertAuthenticatedChatGptPage(verifierPage);
+      return {
+        codexWebModels,
+        solAvailable: codexWebModels.some(({ id }) => id.endsWith("-sol")),
+        proAvailable: codexWebModels.some(({ efforts }) => efforts.includes("max")),
+        url: verifierPage.url(),
+      };
+    }
+    await verifierPage
+      .locator(CHATGPT_COMPOSER_SELECTOR)
+      .first()
+      .waitFor({ state: "visible", timeout: 60_000 });
+    await assertAuthenticatedChatGptPage(verifierPage);
+    await assertTemporaryChatPage(verifierPage);
+    return { ...(await detectChatGptAccountCapabilities(verifierPage)), url: verifierPage.url() };
+  });
+}
+
 export async function inspectBrowserLoginCapabilities(
   config: BrowserLoginConfig
-): Promise<ChatGptWebAccountCapabilities> {
+): Promise<CodexWebBrowserCapabilities> {
   if (
     !existsSync(config.storageStatePath) ||
     !existsSync(loginVerificationMarkerPath(config.storageStatePath))
@@ -170,20 +232,23 @@ export async function inspectBrowserLoginCapabilities(
   }
   const inspected = await inspectStoredState(config, config.storageStatePath);
   writeVerificationMarker(config.storageStatePath, inspected);
-  return { solAvailable: inspected.solAvailable, proAvailable: inspected.proAvailable };
+  const { url: _url, ...capabilities } = inspected;
+  return capabilities;
 }
 
 export function storedBrowserLoginCapabilities(
-  config: BrowserLoginConfig
-): Partial<ChatGptWebAccountCapabilities> {
+  config: Pick<BrowserLoginConfig, "storageStatePath">
+): Partial<CodexWebBrowserCapabilities> {
   if (!browserLoginStateExists(config)) return {};
   try {
     const marker = JSON.parse(
       readFileSync(loginVerificationMarkerPath(config.storageStatePath), "utf8")
     ) as Partial<LoginVerificationMarker>;
+    if (marker.capabilityProbeVersion !== CAPABILITY_PROBE_VERSION) return {};
     return {
       ...(typeof marker.solAvailable === "boolean" ? { solAvailable: marker.solAvailable } : {}),
       ...(typeof marker.proAvailable === "boolean" ? { proAvailable: marker.proAvailable } : {}),
+      ...(Array.isArray(marker.codexWebModels) ? { codexWebModels: marker.codexWebModels } : {}),
     };
   } catch {
     return {};

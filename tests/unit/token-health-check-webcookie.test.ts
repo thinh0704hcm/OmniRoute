@@ -225,4 +225,31 @@ describe("web-cookie health probe (#11488)", () => {
     );
     assert.equal(seenKey, "token=abc");
   });
+  it("never probes a managed login: credential as a cookie", async () => {
+    for (const provider of ["chatgpt-web-codex", "gemini-web-task"]) {
+      let probed = false;
+      let persisted: Record<string, unknown> | null = null;
+      const handled = await checkWebCookieConnectionIfNeeded(
+        baseParams({
+          conn: {
+            id: "login-1",
+            provider,
+            apiKey:
+              'login:{"account":"a@example.test","password":"x","totpSeed":"JBSWY3DPEHPK3PXP"}',
+          },
+          probeFn: async () => {
+            probed = true;
+            return { valid: false, error: "SESSION_EXPIRED", errorCode: "AUTH_007" };
+          },
+          persistFn: async (_id, data) => {
+            persisted = data as Record<string, unknown>;
+            return null;
+          },
+        })
+      );
+      assert.equal(handled, true);
+      assert.equal(probed, false, `${provider} login credential must not be sent as a cookie`);
+      assert.deepEqual(persisted, { lastHealthCheckAt: NOW });
+    }
+  });
 });

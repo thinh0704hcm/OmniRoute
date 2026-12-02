@@ -17,6 +17,19 @@ import { validateProviderApiKeySchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { runWithProxyContextOrDirect } from "@omniroute/open-sse/utils/proxyFetch.ts";
 import { rejectRetiredCommonChatGptWebProvider } from "@/lib/providers/chatgptWebRetirementResponse";
+import {
+  getWebAccountOperatorAction,
+  getWebAccountOperatorProgress,
+} from "@/lib/providers/webAccountOperatorAction";
+
+export async function GET(request: Request) {
+  const id = new URL(request.url).searchParams.get("action") || "";
+  const progress = await getWebAccountOperatorProgress(request, id);
+  return NextResponse.json(progress ?? { error: "Dashboard sign-in required" }, {
+    status: progress ? 200 : 401,
+    headers: { "Cache-Control": "no-store" },
+  });
+}
 
 function sanitizeAuditUrl(url: string | null | undefined) {
   if (!url) return null;
@@ -131,6 +144,7 @@ export async function POST(request) {
       proxyToUse = providerProxy || globalProxy || null;
     }
 
+    const webLogin = await getWebAccountOperatorAction(request);
     const result = projectProviderValidationResultForPublicResponse(
       await runWithProxyContextOrDirect(proxyToUse || null, () =>
         validateProviderApiKey({
@@ -141,6 +155,7 @@ export async function POST(request) {
           // dispatch may only run for loopback/LAN peers — the trusted
           // peer-locality header, never a client-supplied value.
           allowLocalSpawn: getRequestPeerLocality(request) !== "remote",
+          webLogin,
         })
       )
     );

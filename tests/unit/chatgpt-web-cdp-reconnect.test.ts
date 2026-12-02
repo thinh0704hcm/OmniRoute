@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser, type BrowserContext } from "playwright-core";
+import type { Browser, BrowserContext } from "playwright-core";
+import { loadPatchright } from "../../open-sse/utils/optionalPatchright.ts";
 import { ChatGptBrowserWorker } from "../../open-sse/vendor/codex-chatgpt-web/adapters/chatgpt-web/browser-worker.ts";
 import { loginVerificationMarkerPath } from "../../open-sse/vendor/codex-chatgpt-web/browser-login.ts";
 
@@ -35,7 +36,13 @@ test("a browser restart replaces stale CDP ownership once for concurrent callers
     waitForLoadState: async () => {},
     evaluate: async () => currentUser,
   };
+  const tabs: { id: number }[] = [];
   const context = {
+    newPage: async () => {
+      const tab = { id: tabs.length };
+      tabs.push(tab);
+      return tab;
+    },
     cookies: async () => cookies,
     pages: () => [page],
   } as unknown as BrowserContext;
@@ -45,6 +52,7 @@ test("a browser restart replaces stale CDP ownership once for concurrent callers
     close: async () => {},
   } as unknown as Browser;
   const stale = { isConnected: () => false } as unknown as Browser;
+  const { chromium } = await loadPatchright();
   const original = chromium.connectOverCDP;
   const previous = process.env.CHATGPT_WEB_CODEX_USE_CDP_PROFILE;
   process.env.CHATGPT_WEB_CODEX_USE_CDP_PROFILE = "1";
@@ -71,6 +79,7 @@ test("a browser restart replaces stale CDP ownership once for concurrent callers
     managedBrowserReady: Promise<{ browser: Browser; context: BrowserContext }>;
     browser: Browser;
     ensureManagedBrowser(): Promise<{ browser: Browser; context: BrowserContext }>;
+    pageForNewTurn(): Promise<{ id: number }>;
     close(): Promise<void>;
   };
   worker.browser = stale;
@@ -83,7 +92,10 @@ test("a browser restart replaces stale CDP ownership once for concurrent callers
     assert.equal(connections, 1);
     assert.equal(results[0].browser, replacement);
     assert.equal(results[1].context, context);
-    await worker.ensureManagedBrowser();
+    const turns = await Promise.all(Array.from({ length: 5 }, () => worker.pageForNewTurn()));
+    assert.deepEqual(turns, tabs);
+    assert.equal(new Set(turns).size, 5);
+    assert.deepEqual(context.pages(), [page], "the operator tab remains owned by the CDP browser");
     assert.equal(connections, 1);
     currentUser = "user-b";
     await assert.rejects(worker.ensureManagedBrowser(), /account does not match/);

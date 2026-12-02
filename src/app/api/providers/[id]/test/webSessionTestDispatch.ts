@@ -1,3 +1,4 @@
+import { isWebAccountProvider } from "@omniroute/open-sse/utils/webAccountCredentials.ts";
 import { getWebSessionCredentialRequirement } from "@/shared/providers/webSessionCredentials";
 
 /**
@@ -26,7 +27,7 @@ const TOKEN_AWARE_VALIDATED_WEB_SESSION_PROVIDERS = new Set([
 ]);
 
 export function shouldUseApiKeyConnectionTest(authType: unknown, providerId: unknown): boolean {
-  if (authType === "apikey") return true;
+  if (isWebAccountProvider(providerId) || authType === "apikey") return true;
   if (authType !== "cookie") return false;
   if (getWebSessionCredentialRequirement(providerId)?.kind !== "token") return false;
   return (

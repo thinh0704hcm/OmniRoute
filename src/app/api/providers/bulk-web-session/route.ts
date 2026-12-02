@@ -19,6 +19,9 @@ import {
   resolveWebSessionImportApiKey,
 } from "@/shared/providers/webSessionCredentials";
 import { rejectRetiredCommonChatGptWebProvider } from "@/lib/providers/chatgptWebRetirementResponse";
+import { resolveProviderId } from "@/shared/constants/providers";
+import { isWebAccountProvider } from "@omniroute/open-sse/utils/webAccountCredentials.ts";
+import { createBulkWebAccount } from "@/lib/providers/bulkWebAccounts";
 
 export async function POST(request: Request) {
   const authError = await requireManagementAuth(request);
@@ -42,6 +45,17 @@ export async function POST(request: Request) {
 
   const retirementResponse = rejectRetiredCommonChatGptWebProvider(provider);
   if (retirementResponse) return retirementResponse;
+
+  const canonicalProvider = resolveProviderId(provider);
+  if (isWebAccountProvider(canonicalProvider)) {
+    return createBulkWebAccount(request, {
+      provider: canonicalProvider,
+      entries: entries.map(({ name, credential }) => ({ name, apiKey: credential })),
+      priority,
+      globalPriority,
+      via: "bulk_web_session",
+    });
+  }
 
   if (!requiresWebSessionCredential(provider)) {
     return NextResponse.json(

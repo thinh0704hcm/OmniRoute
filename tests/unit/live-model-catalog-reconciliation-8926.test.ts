@@ -102,6 +102,18 @@ test("#8926: explicit provider/model rejects a stale static model before upstrea
   );
 });
 
+test("Codex Web routes real picker IDs before the provider-wide catalog is synced", async () => {
+  const provider = "chatgpt-web-codex";
+  await seedProviderCatalog(provider, "codex-picker-live-catalog", ["gpt-5.6-sol"]);
+  for (const alias of [provider, "cgpt-codex"]) {
+    const resolved = await getModelInfo(`${alias}/gpt-6.2-sol`);
+    assert.equal(resolved.provider, provider);
+    assert.equal(resolved.model, "gpt-6.2-sol");
+  }
+  const invalid = await getModelInfo(`${provider}/not-a-picker-model`);
+  assert.equal(invalid.errorType, "model_not_found");
+});
+
 test("reconcile accepts a live model with matching canonical or alias provider prefix", async () => {
   const { reconcileProvidersWithActiveSyncedCatalog } =
     await import("../../src/lib/db/models/activeSyncedCatalog.ts");

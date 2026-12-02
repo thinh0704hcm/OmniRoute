@@ -11,15 +11,16 @@ export const CHATGPT_COMPOSER_SELECTOR = [
   '[contenteditable="true"][role="textbox"]',
   '[contenteditable="true"][role="textbox"].ProseMirror',
 ].join(", ");
-export const CHATGPT_EFFORT_CONTROL_SELECTOR = [
+export const CHATGPT_MODEL_PICKER_SELECTOR = [
   'button[data-codex-intelligence-trigger="true"]',
-  'button[aria-haspopup="menu"][data-tone="neutral"]',
   'button[data-testid="model-switcher-dropdown-button"][aria-haspopup="menu"]',
 ].join(", ");
+// The older, generic neutral button only identifies the control inside the composer.
+export const CHATGPT_EFFORT_CONTROL_SELECTOR = `${CHATGPT_MODEL_PICKER_SELECTOR}, button[aria-haspopup="menu"][data-tone="neutral"]`;
 export const CHATGPT_EFFORT_MENU_SELECTOR = [
-  '[data-testid="composer-intelligence-picker-content"]:has([role="menuitemradio"], [data-model-reasoning-effort-slider])',
-  '[role="menu"]:has([role="menuitemradio"], [data-model-reasoning-effort-slider])',
-  '[role="group"]:has([role="menuitemradio"], [data-model-reasoning-effort-slider])',
+  '[data-testid="composer-intelligence-picker-content"]:has([role="menuitemradio"], [data-model-reasoning-effort-slider], [role="status"])',
+  '[role="menu"]:has([role="menuitemradio"], [data-model-reasoning-effort-slider], [role="status"])',
+  '[role="group"]:has([role="menuitemradio"], [data-model-reasoning-effort-slider], [role="status"])',
 ].join(", ");
 export const CHATGPT_EFFORT_ITEM_SELECTOR = '[role="menuitemradio"]';
 export const CHATGPT_EFFORT_SLIDER_SELECTOR =
@@ -28,13 +29,22 @@ export const CHATGPT_EFFORT_SLIDER_MAX_OPTIONS = 5;
 export const CHATGPT_STOP_BUTTON_SELECTOR = '[data-testid="stop-button"]';
 export const CHATGPT_COMPLETION_ACTION_SELECTOR =
   'button[data-testid="copy-turn-action-button"], button[aria-label="Copy"], button[aria-label="Copiar"]';
+const CODEX_LOCAL_TRANSCRIPT =
+  '[data-app-shell-active-page="true"] [data-rail-chat-transcript="true"]';
+const CODEX_LOCAL_MESSAGE = "[data-history-message-id][data-content-search-unit-key]";
+const CODEX_LOCAL_USER_TURN = `${CODEX_LOCAL_TRANSCRIPT} [data-local-conversation-user-anchor="true"]${CODEX_LOCAL_MESSAGE}`;
+const CODEX_LOCAL_ASSISTANT_TURN = `${CODEX_LOCAL_TRANSCRIPT} [data-local-conversation-final-assistant="true"] > ${CODEX_LOCAL_MESSAGE}`;
+export const CHATGPT_CODEX_LOCAL_TURN_SELECTOR = `:is(${CODEX_LOCAL_USER_TURN}, ${CODEX_LOCAL_ASSISTANT_TURN})`;
+
 export const CHATGPT_ASSISTANT_TURN_SELECTOR = [
+  CODEX_LOCAL_ASSISTANT_TURN,
   '[data-chatgpt-search-unit-key$=":assistant"]',
   '[data-testid^="conversation-turn-"][data-turn="assistant"]',
   '[data-testid^="conversation-turn-"][data-message-author-role="assistant"]',
   '[data-testid^="conversation-turn-"]:has([data-message-author-role="assistant"])',
 ].join(", ");
 export const CHATGPT_USER_TURN_SELECTOR = [
+  CODEX_LOCAL_USER_TURN,
   '[data-chatgpt-search-unit-key$=":user"]',
   '[data-testid^="conversation-turn-"][data-turn="user"]',
   '[data-testid^="conversation-turn-"][data-message-author-role="user"]',
@@ -123,19 +133,60 @@ export async function assertTemporaryChatPage(page: Page): Promise<void> {
   }
 }
 
+export async function chatGptEffortControl(page: Page, composer: Locator): Promise<Locator> {
+  const dedicated = page.locator(CHATGPT_MODEL_PICKER_SELECTOR).filter({ visible: true });
+  if (await dedicated.count()) return dedicated.last();
+  return composer
+    .locator("xpath=ancestor::form[1]")
+    .locator(CHATGPT_EFFORT_CONTROL_SELECTOR)
+    .filter({ visible: true })
+    .or(dedicated)
+    .last();
+}
+
+export async function dismissChatGptTemporaryChatOnboarding(page: Page): Promise<boolean> {
+  const dialog = page
+    .locator('[role="dialog"]')
+    .filter({ hasText: "Not in history" })
+    .filter({ hasText: "No model training" })
+    .filter({ hasText: "Memory off" })
+    .last();
+  if (!(await dialog.isVisible().catch(() => false))) return false;
+  const continueButton = dialog.getByRole("button", { name: "Continue", exact: true }).last();
+  if (!(await continueButton.isVisible().catch(() => false))) {
+    throw new Error("ChatGPT Temporary Chat onboarding is visible without its Continue action");
+  }
+  await continueButton.click({ force: true });
+  await dialog.waitFor({ state: "hidden", timeout: 10_000 });
+  return true;
+}
+
+function capabilitiesFromEffortCount(count: number): ChatGptWebAccountCapabilities {
+  return { solAvailable: count >= 3, proAvailable: count >= 5 };
+}
+
 export async function detectChatGptAccountCapabilities(
   page: Page,
   options: { selectorTimeoutMs?: number; stableAbsenceMs?: number } = {}
 ): Promise<ChatGptWebAccountCapabilities> {
   const composers = page.locator(CHATGPT_COMPOSER_SELECTOR).filter({ visible: true });
-  const composer = composers.last();
-  const composerForm = composer.locator("xpath=ancestor::form[1]");
-  const effortButton = composerForm.locator(CHATGPT_EFFORT_CONTROL_SELECTOR).last();
+  let effortButton: Locator;
   const deadline = Date.now() + (options.selectorTimeoutMs ?? 30_000);
   const stableAbsenceMs = options.stableAbsenceMs ?? 12_000;
   let absenceSince: number | undefined;
   let presenceObservations = 0;
   while (true) {
+    await dismissChatGptTemporaryChatOnboarding(page);
+    if (
+      await page
+        .getByRole("alert")
+        .filter({ hasText: /failed to load subscription/i })
+        .first()
+        .isVisible()
+    ) {
+      throw new Error("ChatGPT could not load the account subscription");
+    }
+    effortButton = await chatGptEffortControl(page, composers.last());
     const effortVisible = await effortButton.isVisible().catch(() => false);
     if (effortVisible) {
       presenceObservations += 1;
@@ -149,14 +200,10 @@ export async function detectChatGptAccountCapabilities(
       .count()
       .then((count) => count === 1)
       .catch(() => false);
-    const formReady = await composerForm
-      .count()
-      .then((count) => count === 1)
-      .catch(() => false);
     const documentReady = await page
       .evaluate(() => document.readyState === "complete")
       .catch(() => false);
-    if (composerReady && formReady && documentReady) {
+    if (composerReady && documentReady) {
       absenceSince ??= Date.now();
       if (Date.now() - absenceSince >= stableAbsenceMs) {
         return { solAvailable: false, proAvailable: false };
@@ -170,7 +217,7 @@ export async function detectChatGptAccountCapabilities(
     await new Promise((resolveSleep) => setTimeout(resolveSleep, 100));
   }
   console.info("[ChatGPT validation] effort control ready");
-  const menu = page.locator(CHATGPT_EFFORT_MENU_SELECTOR).last();
+  const menu = page.locator(CHATGPT_EFFORT_MENU_SELECTOR).filter({ visible: true }).last();
   const menuVisible = await menu.isVisible().catch(() => false);
   const menuExpanded = await effortButton.getAttribute("aria-expanded").catch(() => null);
   if (!menuVisible && menuExpanded !== "true") {
@@ -213,10 +260,10 @@ export async function detectChatGptAccountCapabilities(
         .find((state) => state !== undefined);
       if (ready === "stepper" || stepperState) {
         if (!stepperState) throw new Error("ChatGPT effort stepper exposed an invalid status");
-        return { solAvailable: true, proAvailable: stepperState.max >= 5 };
+        return capabilitiesFromEffortCount(stepperState.max);
       }
       if (!sliderVisible) {
-        return { solAvailable: true, proAvailable: (await efforts.count()) >= 5 };
+        return capabilitiesFromEffortCount(await efforts.filter({ visible: true }).count());
       }
       const state = parseChatGptEffortSliderState(
         await slider.getAttribute("aria-valuemin"),
@@ -224,7 +271,7 @@ export async function detectChatGptAccountCapabilities(
         await slider.getAttribute("aria-valuenow")
       );
       if (!state) throw new Error("ChatGPT effort slider exposed an invalid ARIA range");
-      return { solAvailable: true, proAvailable: state.max - state.min + 1 >= 5 };
+      return capabilitiesFromEffortCount(state.max - state.min + 1);
     } finally {
       waitAbort.abort();
     }

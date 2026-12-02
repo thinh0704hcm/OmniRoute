@@ -1,6 +1,7 @@
 import { WEB_COOKIE_PROVIDERS } from "@/shared/constants/providers";
 import { validateWebCookieProvider } from "@/lib/providers/validation/webCookie";
 import { updateProviderConnection } from "@/lib/db/providers";
+import { isWebAccountCredential } from "@omniroute/open-sse/utils/webAccountCredentials.ts";
 
 /**
  * Verify-only background probe for web-cookie connections (#11488).
@@ -96,7 +97,9 @@ export async function checkWebCookieConnectionIfNeeded(params: {
   const label = `${String(conn.provider)}/${getConnectionLogLabel(conn)}`;
 
   const credential = readCredential(conn);
-  if (!credential) {
+  // A managed `login:` credential is account JSON, not a cookie: sending it as a
+  // Cookie header would leak it upstream and a 401/403 would wrongly expire the row.
+  if (!credential || isWebAccountCredential(credential)) {
     await persist(conn.id, { lastHealthCheckAt: now });
     return true;
   }

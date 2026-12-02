@@ -366,6 +366,7 @@ const LOBE_PROVIDER_ALIASES = {
   friendliai: "Friendli",
   gemini: "Gemini",
   "gemini-web": "Gemini",
+  "gemini-web-task": "Gemini",
   github: "GithubCopilot",
   "github-copilot": "GithubCopilot",
   "ghe-copilot": "GithubCopilot",

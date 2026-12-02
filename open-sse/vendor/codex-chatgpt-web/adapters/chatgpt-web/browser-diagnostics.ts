@@ -10,8 +10,9 @@ import {
   CHATGPT_COMPOSER_SELECTOR,
   CHATGPT_EFFORT_CONTROL_SELECTOR,
   CHATGPT_EFFORT_ITEM_SELECTOR,
+  CHATGPT_USER_TURN_SELECTOR,
 } from "../../chatgpt-session";
-import { atomicWriteFile } from "../../config";
+import { atomicWriteFile, getConfigDir } from "../../config";
 
 const CHATGPT_BROWSER_OBSERVATION_PROBE_TIMEOUT_MS = 20_000;
 
@@ -90,6 +91,25 @@ function pruneBrowserDiagnostics(root: string): void {
   }
 }
 
+/** Record picker startup without capturing account, conversation or payment contents. */
+export function captureChatGptCodexNavigationFailure(state: {
+  stage: string;
+  openedMenu: boolean;
+  selectedCodex: boolean;
+  dismissedPayment: boolean;
+}): void {
+  try {
+    const root = join(getConfigDir(), "diagnostics", "browser-turns");
+    const directory = join(root, `codex-picker-${randomUUID()}`);
+    privateDirectory(root);
+    privateDirectory(directory);
+    atomicWriteFile(join(directory, "codex-navigation-failed.json"), `${JSON.stringify(state)}\n`);
+    pruneBrowserDiagnostics(root);
+  } catch {
+    // Diagnostics must not replace the original browser failure.
+  }
+}
+
 export class ChatGptBrowserDiagnostics {
   private readonly directory: string;
   private sequence = 0;
@@ -127,6 +147,7 @@ export class ChatGptBrowserDiagnostics {
               effortControlSelector,
               effortItemSelector,
               assistantTurnSelector,
+              userTurnSelector,
             }) => {
               const rendered = (element: Element): boolean => {
                 const candidate = element as HTMLElement;
@@ -186,9 +207,7 @@ export class ChatGptBrowserDiagnostics {
                 connectorRows: rows('.__menu-item[tabindex="0"]', 40),
                 overlays: rows('[role="dialog"], [role="alert"], [role="status"]', 30),
                 turns: {
-                  user: document.querySelectorAll(
-                    '[data-testid^="conversation-turn-"][data-message-author-role="user"]'
-                  ).length,
+                  user: document.querySelectorAll(userTurnSelector).length,
                   assistant: assistantTurns.map((element) => ({
                     textChars: (element.textContent ?? "").length,
                     htmlChars: (element as HTMLElement).innerHTML.length,
@@ -201,6 +220,7 @@ export class ChatGptBrowserDiagnostics {
               effortControlSelector: CHATGPT_EFFORT_CONTROL_SELECTOR,
               effortItemSelector: CHATGPT_EFFORT_ITEM_SELECTOR,
               assistantTurnSelector: CHATGPT_ASSISTANT_TURN_SELECTOR,
+              userTurnSelector: CHATGPT_USER_TURN_SELECTOR,
             }
           )
         ),

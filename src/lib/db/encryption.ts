@@ -27,6 +27,11 @@
 
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync, createHash } from "crypto";
 
+import {
+  isWebAccountCredential,
+  isWebAccountProvider,
+} from "@omniroute/open-sse/utils/webAccountCredentials.ts";
+
 const ALGORITHM = "aes-256-gcm";
 const IV_LENGTH = 16;
 const KEY_LENGTH = 32;
@@ -615,10 +620,24 @@ export function probeStoredSecrets(db: {
  * to migrate tokens automatically.
  */
 export function encryptConnectionFields<T extends ConnectionFields | null | undefined>(conn: T): T {
-  if (!isEncryptionEnabled()) return conn;
   if (!conn) return conn;
+  const webAccountLogin = isWebAccountCredential(conn.apiKey);
+  if (
+    webAccountLogin &&
+    typeof conn.provider === "string" &&
+    !isWebAccountProvider(conn.provider)
+  ) {
+    throw new Error("Browser account login is supported by Codex Web and Gemini Task.");
+  }
+  if (!isEncryptionEnabled()) {
+    if (webAccountLogin) throw new Error("Web account login requires STORAGE_ENCRYPTION_KEY.");
+    return conn;
+  }
 
   if (conn.apiKey) conn.apiKey = encrypt(conn.apiKey);
+  if (webAccountLogin && !looksEncrypted(conn.apiKey)) {
+    throw new Error("Could not encrypt the web account login credential.");
+  }
   if (conn.accessToken) conn.accessToken = encrypt(conn.accessToken);
   if (conn.refreshToken) conn.refreshToken = encrypt(conn.refreshToken);
   if (conn.idToken) conn.idToken = encrypt(conn.idToken);

@@ -24,6 +24,8 @@ import {
 } from "@/lib/providers/modelListingCapability";
 import { mergeModelsWithCustomPrecedence } from "@/lib/providers/modelMetadataPrecedence";
 import { addModelsSuffix } from "@/lib/providers/validation/urlHelpers";
+import { getProviderConnectionById } from "@/lib/db/providers";
+import { mergeConnectionProviderSpecificData } from "@/lib/db/providers/providerSpecificDataMerge";
 import { getCachedProviderConnectionById } from "@/lib/db/readCache";
 import { resolveProxyForProvider } from "@/lib/db/proxies";
 import { resolveProxyForConnection } from "@/lib/db/settings";
@@ -582,6 +584,74 @@ export async function GET(
         })
       );
     };
+
+    if (provider === "chatgpt-web-codex") {
+      const { readCodexWebModelCatalog } =
+        await import("@omniroute/open-sse/services/chatgptWebCodexAdmin.ts");
+      const providerData = asRecord(connection.providerSpecificData);
+      const saved = readCodexWebModelCatalog(providerData.codexWebModels);
+      const toModels = (catalog: typeof saved) =>
+        catalog.map((model) => ({
+          id: model.id,
+          name: model.name,
+          owned_by: provider,
+          apiFormat: "responses",
+          supportedEndpoints: ["responses"],
+          ...(model.efforts.length
+            ? {
+                supportsThinking: true,
+                supportedThinkingEfforts: model.efforts,
+              }
+            : {}),
+          ...(model.defaultEffort ? { defaultThinkingEffort: model.defaultEffort } : {}),
+        }));
+      if (!refresh && saved.length) return await buildApiDiscoveryResponse(toModels(saved));
+
+      if (isModelSyncLocalSpawnDenied(request)) {
+        return saved.length
+          ? buildResponse({ provider, connectionId, models: toModels(saved), source: "cache" })
+          : errorResponse(403, "Verify the Codex web picker from the OmniRoute host first.");
+      }
+      try {
+        const { probeChatGptWebCodexBrowser } =
+          await import("@omniroute/open-sse/services/chatgptWebCodexAdmin.ts");
+        const { readChatGptCodexPicker } =
+          await import("@omniroute/open-sse/vendor/codex-chatgpt-web/codex-picker.ts");
+        const models = await probeChatGptWebCodexBrowser(connection, async (page) => {
+          await page.goto("https://chatgpt.com/", {
+            waitUntil: "domcontentloaded",
+            timeout: 25_000,
+          });
+          return readChatGptCodexPicker(page);
+        });
+        const current = await getProviderConnectionById(connectionId);
+        if (
+          !current ||
+          current.provider !== provider ||
+          current.apiKey !== connection.apiKey ||
+          asRecord(current.providerSpecificData).cookie !== providerData.cookie
+        ) {
+          return errorResponse(409, "The Codex Web connection changed during model discovery.");
+        }
+        await mergeConnectionProviderSpecificData(connectionId, {
+          codexWebModels: models,
+          solAvailable: models.some(({ id }) => id.endsWith("-sol")),
+          proAvailable: models.some(({ efforts }) => efforts.includes("max")),
+          browserVerified: true,
+        });
+        return await buildApiDiscoveryResponse(toModels(models));
+      } catch (error) {
+        const warning = sanitizeErrorMessage(error instanceof Error ? error.message : error);
+        if (!saved.length) return errorResponse(502, warning);
+        return buildResponse({
+          provider,
+          connectionId,
+          models: toModels(saved),
+          source: "cache",
+          warning,
+        });
+      }
+    }
 
     if (provider === "reka") {
       // reka has no remote model-discovery endpoint — the local catalog is the

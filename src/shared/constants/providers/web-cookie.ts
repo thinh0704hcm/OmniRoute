@@ -31,7 +31,7 @@ export const WEB_COOKIE_PROVIDERS = {
     textIcon: "CC",
     website: "https://chatgpt.com",
     authHint:
-      "Paste the full ChatGPT Cookie header. OmniRoute verifies it in an isolated headless browser profile.",
+      "Enter login:{account,password,totpSeed} for OpenAI account sign-in, or paste the full ChatGPT Cookie header.",
     subscriptionRisk: true,
     riskNoticeVariant: "webCookie",
     toolCalling: "native",
@@ -64,6 +64,21 @@ export const WEB_COOKIE_PROVIDERS = {
     subscriptionRisk: true,
     riskNoticeVariant: "webCookie",
     // #7286 Level 2: tools[] is prompt-emulated via webTools.ts (parseToolCallsFromText).
+    toolCalling: "emulated",
+  },
+  "gemini-web-task": {
+    id: "gemini-web-task",
+    serviceKinds: ["llm"],
+    alias: "gweb-task",
+    name: "Gemini Web (Task Mode)",
+    icon: "auto_awesome",
+    color: "#4285F4",
+    textIcon: "GWTask",
+    website: "https://gemini.google.com",
+    authHint:
+      "Enter login:{account,password,totpSeed} for Google account sign-in, or paste the Gemini cookie.",
+    subscriptionRisk: true,
+    riskNoticeVariant: "webCookie",
     toolCalling: "emulated",
   },
   "perplexity-web": {

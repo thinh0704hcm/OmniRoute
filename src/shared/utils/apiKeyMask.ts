@@ -7,13 +7,15 @@
  * implementation.
  */
 
+import { isWebAccountCredential } from "@omniroute/open-sse/utils/webAccountCredentials.ts";
+
 const MASK = "****";
 /** `<first 8>****<last 4>` — the shape `maskStoredApiKey` produces. */
 const MASKED_SHAPE = /^[^*]{0,8}\*{4}[^*]{0,4}$/;
 
 export function maskStoredApiKey(key: unknown): string | null {
   if (typeof key !== "string") return null;
-  return key.slice(0, 8) + MASK + key.slice(-4);
+  return isWebAccountCredential(key) ? MASK : key.slice(0, 8) + MASK + key.slice(-4);
 }
 
 const LAST4_BULLETS = "••••••••";

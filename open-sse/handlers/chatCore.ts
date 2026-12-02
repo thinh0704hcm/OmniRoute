@@ -2831,10 +2831,11 @@ async function handleChatCoreInner({
   // silently serve a pinned request using another account. Keyless requests
   // still deduplicate when their connection matches. Rotation within a single
   // execution is constrained by the first-attempt-only allowDedup policy.
+  const dedupConversationScope = provider === "gemini-web-task" ? conversationId : null;
   const dedupHash = dedupEnabled
     ? computeRequestHash(
         dedupRequestBody,
-        `${apiKeyInfo?.id ?? ""}:${getCurrentConnectionId() ?? ""}`,
+        `${apiKeyInfo?.id ?? ""}:${getCurrentConnectionId() ?? ""}${dedupConversationScope ? `:${dedupConversationScope}` : ""}`,
         trustedEffortContext
       )
     : null;
@@ -2849,6 +2850,7 @@ async function handleChatCoreInner({
     connectionId,
     contextEditingEnabled,
     correlationId,
+    conversationId,
     credentials,
     dedupEnabled,
     dedupHash,

@@ -64,6 +64,8 @@ export function providerUsesExclusiveSyncedListing(providerId: string): boolean 
     providerIsCursor(id) ||
     id === "codex" ||
     id === "cx" ||
+    id === "chatgpt-web-codex" ||
+    id === "cgpt-codex" ||
     id === "codebuddy-cn" ||
     id === "chatgpt"
   );

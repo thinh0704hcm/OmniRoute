@@ -1,3 +1,6 @@
+import type { Page } from "playwright";
+import { isBrowserClosedError } from "./browserErrors.ts";
+
 /**
  * Read Gemini Web's answer from the rendered page instead of the network (#21116).
  *
@@ -427,6 +430,118 @@ export async function waitForGeminiDomReply(
       stableSince = Date.now();
     } else if (Date.now() - stableSince >= stableMs) return snap.text;
     await page.waitForTimeout(pollMs);
+  }
+  return "";
+}
+
+// ---- Fork (phase5): progress-aware reader used by gemini-web-task streaming ----
+
+export const GEMINI_STOP_SELECTOR =
+  '[data-test-id="stop-button"], [data-test-id="stop-response-button"], button.send-button.stop, ' +
+  'button:has(mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"])';
+
+/** Runs in the browser. Only response bodies and generation controls are read. */
+export function readGeminiDomSnapshot({
+  previousReplyCount,
+  hasTools,
+  stopSelector,
+  captureProgress,
+}: {
+  previousReplyCount: number;
+  hasTools: boolean;
+  stopSelector?: string;
+  captureProgress?: boolean;
+}) {
+  const replies = document.querySelectorAll("model-response");
+  const reply = replies.length > previousReplyCount ? replies[replies.length - 1] : undefined;
+  const layout = {
+    visible(element: Element) {
+      return (
+        element.getClientRects().length > 0 && getComputedStyle(element).visibility === "visible"
+      );
+    },
+  };
+  const generating =
+    Boolean(reply?.closest('[aria-busy="true"]') || reply?.querySelector('[aria-busy="true"]')) ||
+    Array.from(
+      document.querySelectorAll(
+        stopSelector ?? '[data-test-id="stop-button"], [data-test-id="stop-response-button"]'
+      )
+    ).some(layout.visible);
+  const message = reply?.querySelector<HTMLElement>("message-content");
+  const body =
+    message && layout.visible(message) ? message : reply?.querySelector<HTMLElement>(".markdown");
+  if ((!captureProgress && generating) || !reply || !body || !layout.visible(body)) {
+    return { generating, complete: false, text: "" };
+  }
+
+  // Ignore copy buttons inside code blocks. Only the response's own actions
+  // can confirm completion when a fast generation skipped the busy sample.
+  const complete =
+    !generating &&
+    Array.from(
+      reply.querySelectorAll(
+        '[data-test-id="copy-button"], [data-test-id="copy-response-button"], ' +
+          '[data-test-id="good-response-button"], [data-test-id="bad-response-button"]'
+      )
+    ).some((button) => !body.contains(button) && layout.visible(button));
+  let text = body.innerText.trim();
+  if (hasTools && !generating) {
+    let offset = 0;
+    for (const node of Array.from(body.querySelectorAll<HTMLElement>("pre, tool, tool_call"))) {
+      const rendered = node.innerText.trim();
+      const source = node.localName === "pre" ? (node.querySelector("code") ?? node) : node;
+      const literal = source.textContent?.trim();
+      if (!rendered || !literal) continue;
+      const replacement =
+        node.localName === "pre"
+          ? /<tool(?:>|_call\b)/.test(literal)
+            ? literal
+            : rendered
+          : `<${node.localName}>${literal}</${node.localName}>`;
+      const index = text.indexOf(rendered, offset);
+      if (index < 0) continue;
+      text = text.slice(0, index) + replacement + text.slice(index + rendered.length);
+      offset = index + replacement.length;
+    }
+  }
+  return { generating, complete, text };
+}
+
+/**
+ * Fork (phase5): wait for a completion signal while streaming progress text.
+ * Unlike `waitForGeminiDomReply` (upstream #21116, Markdown, stable-text based) this
+ * reads innerText, restores tool-call literals and reports partial text via `onProgress`.
+ */
+export async function waitForGeminiDomReplyWithProgress(
+  page: Pick<Page, "evaluate" | "waitForTimeout">,
+  previousReplyCount: number,
+  hasTools: boolean,
+  isFinished: () => boolean,
+  onProgress?: (text: string) => void
+): Promise<string> {
+  let sawGeneration = false;
+  let settledText = "";
+  while (!isFinished()) {
+    const snapshot = await page
+      .evaluate(readGeminiDomSnapshot, {
+        previousReplyCount,
+        hasTools,
+        stopSelector: GEMINI_STOP_SELECTOR,
+        captureProgress: Boolean(onProgress),
+      })
+      .catch((error: unknown) => {
+        // A page navigation can replace the execution context during submission.
+        if (error instanceof Error && isBrowserClosedError(error.message)) throw error;
+        return undefined;
+      });
+    sawGeneration ||= snapshot?.generating === true;
+    if (snapshot?.generating && snapshot.text && !isFinished()) onProgress?.(snapshot.text);
+    const text =
+      snapshot && !snapshot.generating && (snapshot.complete || sawGeneration) ? snapshot.text : "";
+    if (text && text === settledText) return text;
+    settledText = text;
+    if (!isFinished()) await page.waitForTimeout(200);
   }
   return "";
 }

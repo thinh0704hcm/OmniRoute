@@ -48,6 +48,33 @@ test("#16935 two cold concurrent acquisitions launch exactly one Chromium", asyn
   await resetGeminiBrowserLeaseForTests();
 });
 
+test("concurrent Gemini acquisitions share one replacement while the old browser closes", async () => {
+  await resetGeminiBrowserLeaseForTests();
+  const closing = Promise.withResolvers<void>();
+  const stale = {
+    isConnected: () => true,
+    close: () => closing.promise,
+    newContext: async () => ({}),
+  };
+  const first = await acquireGeminiBrowser(async () => stale);
+  await releaseGeminiBrowser(first);
+
+  let launches = 0;
+  const replace = async () => {
+    launches += 1;
+    return fakeBrowser({ closed: false });
+  };
+  const a = acquireGeminiBrowser(replace);
+  const b = acquireGeminiBrowser(replace);
+  closing.resolve();
+  const [left, right] = await Promise.all([a, b]);
+  assert.equal(left, right);
+  assert.equal(launches, 1);
+  await releaseGeminiBrowser(left);
+  await releaseGeminiBrowser(right);
+  await resetGeminiBrowserLeaseForTests();
+});
+
 test("#16935 'page.waitForTimeout: ...browser has been closed' is not a terminal 400", async () => {
   await resetGeminiBrowserLeaseForTests();
   const playwright = await import("playwright");

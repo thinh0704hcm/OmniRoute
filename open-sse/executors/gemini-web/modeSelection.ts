@@ -116,6 +116,16 @@ export const GEMINI_WEB_MODEL_MODES: Readonly<Record<string, GeminiWebModeDescri
       '[data-test-id="bard-mode-menu-button"] .mode-title, [data-test-id="bard-mode-menu-button"]',
     expectedIndicatorPattern: /\bflash\b(?!.*\blite\b)/i,
   },
+  // Fork (gemini-web-task): the fallback model Gemini switches to under load.
+  "gemini-3.8-flash": {
+    id: "gemini-3.8-flash",
+
+    toggleSelector:
+      '[data-test-id="bard-mode-menu-button"], button[aria-haspopup="menu"][aria-label*="model" i]',
+    activeIndicatorSelector:
+      '[data-test-id="bard-mode-menu-button"] .mode-title, [data-test-id="bard-mode-menu-button"]',
+    expectedIndicatorPattern: /\b3\.8\s+flash\b(?![\s-]+lite\b)/i,
+  },
   "gemini-3.1-flash-lite": {
     id: "gemini-3.1-flash-lite",
 
@@ -364,7 +374,10 @@ export function resolveGeminiModelMode(modelId: string): GeminiWebModeDescriptor
 export async function selectGeminiModel(
   page: GeminiAutomationPage,
   modelId: string,
-  timeoutMs?: number
+  timeoutMs?: number,
+  // Fork (phase5): task mode asked to verify the default mode too. Upstream's menu
+  // path always verifies, so the flag is kept only for call-site compatibility.
+  _verifyDefault = false
 ): Promise<GeminiModeSelectionResult> {
   const descriptor = resolveGeminiModelMode(modelId);
   if (!descriptor) return { confirmed: false, reason: "unknown_model" };

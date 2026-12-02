@@ -340,6 +340,7 @@ export default function ProviderModalsPanel({
           commandCodeAuthState={commandCodeAuthState}
           onStartCommandCodeAuth={handleStartCommandCodeAuth}
           onSave={handleSaveApiKey}
+          onBulkSaved={fetchConnections}
           onClose={handleCloseAddApiKeyModal}
         />
       )}

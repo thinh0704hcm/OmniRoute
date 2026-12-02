@@ -101,6 +101,7 @@ import { getMegabrainUsage } from "./usage/megabrain.ts";
 import { getChatPlaygroundUsage } from "./usage/chatplayground.ts";
 import { getTokenRouterUsage } from "./usage/tokenrouter.ts";
 import { getCloudflareAiUsage } from "./usage/cloudflareAi.ts";
+import { isWebAccountProvider } from "../utils/webAccountCredentials.ts";
 import { getXkiroUsage } from "./usage/xkiro.ts";
 import { getZedHostedUsage } from "./usage/zedHosted.ts";
 import { getMuseUsage } from "./usage/museCode.ts";
@@ -140,12 +141,15 @@ export async function getUsageForProvider(
 ) {
   const { id, provider, accessToken, apiKey, providerSpecificData, projectId, email } = connection;
 
-  if (isKimiCodingConnection(connection)) {
-    return await getKimiUsage(accessToken, apiKey, providerSpecificData, options);
-  }
+  // Browser providers read usage from their own account even with a base URL override.
+  if (!isWebAccountProvider(provider)) {
+    if (isKimiCodingConnection(connection)) {
+      return await getKimiUsage(accessToken, apiKey, providerSpecificData, options);
+    }
 
-  if (isMoonshotOpenPlatformConnection(connection)) {
-    return await getMoonshotOpenPlatformUsage(connection);
+    if (isMoonshotOpenPlatformConnection(connection)) {
+      return await getMoonshotOpenPlatformUsage(connection);
+    }
   }
 
   // openai-/anthropic-compatible-* ids are generated per connection, so they can never
@@ -161,6 +165,14 @@ export async function getUsageForProvider(
   }
 
   switch (provider) {
+    case "chatgpt-web-codex": {
+      const { getChatGptWebCodexUsage } = await import("./usage/chatgptWebCodex.ts");
+      return getChatGptWebCodexUsage(connection);
+    }
+    case "gemini-web-task": {
+      const { getGeminiWebTaskUsage } = await import("./usage/geminiWebTask.ts");
+      return getGeminiWebTaskUsage(connection);
+    }
     case "github":
       return await getGitHubUsage(accessToken, providerSpecificData, id || "");
     case "antigravity":

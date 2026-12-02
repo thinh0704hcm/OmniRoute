@@ -1,4 +1,33 @@
 /* Adapted from miuuyy/codex-chatgpt-web commit 09877fa21ffdbf20979623ef501046fc02a750d7 (MIT). */
+import { stripVTControlCharacters } from "node:util";
+import { sanitizeErrorMessage } from "../../../../utils/errorSanitization.ts";
+
+export const CHATGPT_BROWSER_LAUNCH_FAILED = "chatgpt_browser_launch_failed";
+export const CHATGPT_BROWSER_LAUNCH_STATUS = 503;
+
+/** A local browser startup failure, with a bounded, sanitized excerpt of Playwright's stderr. */
+export class ChatGptBrowserLaunchError extends Error {
+  constructor(cause: unknown) {
+    const lines =
+      typeof cause === "string" || cause instanceof Error
+        ? stripVTControlCharacters(cause instanceof Error ? cause.message : cause).split(/\r?\n/)
+        : [];
+    const reason = sanitizeErrorMessage(lines[0]).slice(0, 400);
+    const stderr = lines.flatMap((line) => {
+      // Playwright may repeat lines in “N ×” form. Ignore stdout, launch arguments and stack frames.
+      const match = /^\s*(?:-\s*|\d+ ×\s*)?\[pid=\d+\]\[err\]\s*(.+)$/.exec(line);
+      return match ? [sanitizeErrorMessage(match[1]).slice(0, 384)] : [];
+    });
+    const excerpt = [...new Set(stderr.filter(Boolean))].slice(-6).join(" | ");
+    super(
+      ["ChatGPT Web Chromium failed to start", reason, excerpt && `Browser stderr: ${excerpt}`]
+        .filter(Boolean)
+        .join(". ")
+    );
+    this.name = "ChatGptBrowserLaunchError";
+  }
+}
+
 export interface ChatGptWebAdapterErrorOptions {
   status: number;
   errorType: string;

@@ -3,8 +3,9 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { atomicWriteFile, getConfigDir } from "../../vendor/codex-chatgpt-web/config.ts";
+import { decodeChatGptWebCodexSecrets, type ChatGptWebCodexSecrets } from "./credentials.ts";
 import { loginVerificationMarkerPath } from "../../vendor/codex-chatgpt-web/browser-login.ts";
-import type { ChatGptWebCodexSecrets } from "./credentials.ts";
+import { requireWebAccountCookie } from "../../utils/webAccountCredentials.ts";
 
 function connectionSegment(connectionId: string): string {
   return createHash("sha256").update(connectionId).digest("hex").slice(0, 32);
@@ -98,6 +99,7 @@ export function readConnectionStorageState(path: string): Record<string, unknown
 }
 
 export function ensureConnectionStorageState(connectionId: string, rawCookie: string): string {
+  rawCookie = requireWebAccountCookie("chatgpt-web-codex", rawCookie);
   const paths = connectionRuntimePaths(connectionId);
   const markerPath = loginVerificationMarkerPath(paths.storageStatePath);
   const fingerprint = cookieFingerprint(rawCookie);
@@ -143,15 +145,17 @@ export function ensureConnectionStorageStateFromCredential(
     }
     const paths = connectionRuntimePaths(connectionId);
     const markerPath = loginVerificationMarkerPath(paths.storageStatePath);
-    const fingerprint = stateFingerprint(credential.storageState);
+    const normalizedStorageState = normalizeStorageStateForPlaywright(credential.storageState);
+    const fingerprint = stateFingerprint(normalizedStorageState);
+    const requiresVerification = credential.requiresBrowserVerification === true;
     if (existsSync(paths.storageStatePath) && existsSync(markerPath)) {
       try {
         const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
         if (
           marker.version === 1 &&
-          marker.authenticated === true &&
-          marker.pendingBrowserVerification !== true &&
-          marker.storageStateFingerprint === fingerprint
+          marker.storageStateFingerprint === fingerprint &&
+          ((marker.authenticated === true && marker.pendingBrowserVerification !== true) ||
+            (requiresVerification && marker.pendingBrowserVerification === true))
         ) {
           return paths.storageStatePath;
         }
@@ -159,16 +163,15 @@ export function ensureConnectionStorageStateFromCredential(
         // Rebuild the protected local working copy below.
       }
     }
-    const normalizedStorageState = normalizeStorageStateForPlaywright(credential.storageState);
     atomicWriteFile(paths.storageStatePath, `${JSON.stringify(normalizedStorageState)}\n`);
     atomicWriteFile(
       markerPath,
       `${JSON.stringify({
         version: 1,
-        authenticated: true,
-        verifiedAt: new Date().toISOString(),
+        authenticated: !requiresVerification,
+        ...(requiresVerification ? {} : { verifiedAt: new Date().toISOString() }),
         storageStateFingerprint: fingerprint,
-        pendingBrowserVerification: credential.requiresBrowserVerification === true,
+        pendingBrowserVerification: requiresVerification,
       })}\n`
     );
     return paths.storageStatePath;
@@ -181,9 +184,7 @@ export function finalizeValidatedChatGptWebCodexSecrets(
   encodedCredential: string,
   validationId: string
 ): { encodedCredential: string; storageState: Record<string, unknown> } {
-  const parsed = JSON.parse(encodedCredential) as Record<string, unknown>;
-  const rawCookie = typeof parsed.cookie === "string" ? cookieHeaderValue(parsed.cookie) : "";
-  if (!rawCookie) throw new Error("A fresh ChatGPT Cookie is required for browser validation");
+  const parsed = decodeChatGptWebCodexSecrets(encodedCredential);
   if (!/^validation-[a-f0-9]{24}$/.test(validationId)) {
     throw new Error("ChatGPT browser validation reference is invalid");
   }
@@ -194,12 +195,15 @@ export function finalizeValidatedChatGptWebCodexSecrets(
     marker.version !== 1 ||
     marker.authenticated !== true ||
     marker.pendingBrowserVerification === true ||
-    marker.cookieFingerprint !== cookieFingerprint(rawCookie)
+    (parsed.storageState
+      ? marker.storageStateFingerprint !==
+        stateFingerprint(normalizeStorageStateForPlaywright(parsed.storageState))
+      : !parsed.cookie || marker.cookieFingerprint !== cookieFingerprint(parsed.cookie))
   ) {
     throw new Error("ChatGPT browser validation does not match the supplied Cookie");
   }
   const storageState = readConnectionStorageState(paths.storageStatePath);
-  const runtimeKey = typeof parsed.runtimeKey === "string" ? parsed.runtimeKey.trim() : "";
+  const runtimeKey = parsed.runtimeKey;
   const next = JSON.stringify({
     version: 2,
     storageState,

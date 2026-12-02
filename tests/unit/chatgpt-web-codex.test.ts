@@ -84,7 +84,7 @@ import {
 } from "../../open-sse/vendor/codex-chatgpt-web/adapters/chatgpt-web/turn-execution.ts";
 import {
   CHATGPT_WEB_CODEX_CONNECTOR_NAME,
-  CHATGPT_WEB_CODEX_RUNTIME_HEADED,
+  chatGptWebCodexRuntimeHeaded,
 } from "../../src/shared/constants/chatgptWebCodex.ts";
 
 test("registers the additive ChatGPT Web Codex provider and current fixed routes", () => {
@@ -92,7 +92,7 @@ test("registers the additive ChatGPT Web Codex provider and current fixed routes
   assert.equal(chatgpt_web_codexProvider.id, "chatgpt-web-codex");
   assert.deepEqual(
     chatgpt_web_codexProvider.models?.map((model) => model.id),
-    ["luna", "think", "instant", "medium", "high", "extra-high", "pro"]
+    []
   );
   assert.deepEqual(
     ["luna", "think", "instant", "medium", "high", "extra-high", "pro"].map(
@@ -105,8 +105,16 @@ test("registers the additive ChatGPT Web Codex provider and current fixed routes
   assert.equal(requireChatGptWebCodexRoute("pro").pro, true);
 });
 
-test("runs the ChatGPT browser headed so Cloudflare sees the verified browser shape", () => {
-  assert.equal(CHATGPT_WEB_CODEX_RUNTIME_HEADED, true);
+test("managed Codex Web enables native headless with the operator setting", (t) => {
+  const prior = process.env.CHATGPT_WEB_CODEX_HEADLESS;
+  t.after(() => {
+    if (prior === undefined) delete process.env.CHATGPT_WEB_CODEX_HEADLESS;
+    else process.env.CHATGPT_WEB_CODEX_HEADLESS = prior;
+  });
+  delete process.env.CHATGPT_WEB_CODEX_HEADLESS;
+  assert.equal(chatGptWebCodexRuntimeHeaded(), true);
+  process.env.CHATGPT_WEB_CODEX_HEADLESS = "1";
+  assert.equal(chatGptWebCodexRuntimeHeaded(), false);
 });
 
 test("runs the Docker browser headed inside a private Xvfb display", () => {
@@ -452,13 +460,17 @@ test("legacy Cookie credentials remain decodable for one-time validation", () =>
   );
 });
 
-test("a bare Playwright state remains pending browser verification", (t) => {
+test("a bare Playwright storage state needs browser verification", (t) => {
   const fixture = { cookies: [], origins: [] };
   const secrets = decodeChatGptWebCodexSecrets(JSON.stringify(fixture));
   assert.deepEqual(secrets.storageState, fixture);
-  const path = ensureConnectionStorageStateFromCredential(crypto.randomUUID(), secrets);
-  t.after(() => rmSync(join(path, ".."), { recursive: true, force: true }));
-  assert.equal(browserLoginStateExists({ storageStatePath: path }), false);
+  const connection = globalThis.crypto.randomUUID();
+  const storageStatePath = ensureConnectionStorageStateFromCredential(connection, secrets);
+  t.after(() => rmSync(join(storageStatePath, ".."), { recursive: true, force: true }));
+  assert.equal(browserLoginStateExists({ storageStatePath }), false);
+  writeVerificationMarker(storageStatePath, { solAvailable: false, proAvailable: false });
+  assert.equal(ensureConnectionStorageStateFromCredential(connection, secrets), storageStatePath);
+  assert.equal(browserLoginStateExists({ storageStatePath }), true);
 });
 
 test("tunnel status is ready only when the process is running and healthy", () => {

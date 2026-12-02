@@ -243,10 +243,14 @@ test("chatCore passes the caller's API key id and selected connection into the d
     fileURLToPath(new URL("../../open-sse/handlers/chatCore.ts", import.meta.url)),
     "utf8"
   );
-  assert.ok(
-    /computeRequestHash\(\s*dedupRequestBody\s*,\s*`\$\{apiKeyInfo\?\.id \?\? ""\}:\$\{getCurrentConnectionId\(\) \?\? ""\}`/.test(
-      source
-    ),
+  assert.match(
+    source,
+    /computeRequestHash\(\s*dedupRequestBody\s*,\s*`\$\{apiKeyInfo\?\.id \?\? ""\}:\$\{getCurrentConnectionId\(\) \?\? ""\}\$\{dedupConversationScope \? `:\$\{dedupConversationScope\}` : ""\}`/,
     "the dedup hash must be namespaced by the calling API key (GHSA-6c7w-56xp-wpc6) and by the selected connection (pinned-connection isolation)"
+  );
+  assert.match(
+    source,
+    /const dedupConversationScope\s*=\s*provider === "gemini-web-task" \? conversationId : null/,
+    "Gemini Task adds its conversation ID so identical prompts cannot share a browser turn across chats"
   );
 });

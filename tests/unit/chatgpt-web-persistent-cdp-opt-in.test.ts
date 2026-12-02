@@ -63,8 +63,8 @@ function tabCapWith(value: string | undefined): number {
   return Number(run.stdout.trim());
 }
 
-test("tab cap stays 5 by default and drops to 1 only with the opt-in", () => {
+test("tab cap stays 5 in both browser modes", () => {
   assert.equal(tabCapWith(undefined), 5);
   assert.equal(tabCapWith("0"), 5);
-  assert.equal(tabCapWith("1"), 1);
+  assert.equal(tabCapWith("1"), 5);
 });

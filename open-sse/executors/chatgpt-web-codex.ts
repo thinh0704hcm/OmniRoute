@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import {
   CHATGPT_WEB_CODEX_CONNECTOR_NAME,
-  CHATGPT_WEB_CODEX_RUNTIME_HEADED,
+  chatGptWebCodexRuntimeHeaded,
 } from "@/shared/constants/chatgptWebCodex";
 
 import { isVerifiedNativeCodexRequest } from "../config/codexIdentity.ts";
@@ -13,11 +13,36 @@ import {
   errorResponse as canonicalErrorResponse,
   sanitizeErrorMessage,
 } from "../utils/error.ts";
-import { drainAwareFailureStatus } from "../utils/drainStatus.ts";
-import { createChatGptWebAdapter } from "../vendor/codex-chatgpt-web/adapters/chatgpt-web/index.ts";
+import {
+  isLegacySessWebAccountCredential,
+  isWebAccountCredential,
+  WEB_ACCOUNT_MIGRATION_MESSAGE,
+} from "../utils/webAccountCredentials.ts";
+import {
+  assertWebAccountPageSignedIn,
+  borrowWebAccount,
+  withWebAccountPage,
+  WebAccountLoginError,
+  type WebAccountSession,
+} from "../utils/webAccountLogin.ts";
+import { drainAwareFailureStatus, isInstanceDraining } from "../utils/drainStatus.ts";
+import { webConversationCaller } from "../utils/webConversationHeads.ts";
+import { parseWebQuotaRetryDelayMs } from "../utils/webQuotaNotice.ts";
+import {
+  CHATGPT_BROWSER_LAUNCH_FAILED,
+  CHATGPT_BROWSER_LAUNCH_STATUS,
+  ChatGptBrowserLaunchError,
+  ChatGptWebAdapterError,
+} from "../vendor/codex-chatgpt-web/adapters/chatgpt-web/adapter-error.ts";
+import { readChatGptCodexPicker } from "../vendor/codex-chatgpt-web/codex-picker.ts";
+import { CHATGPT_TEMPORARY_CHAT_URL } from "../vendor/codex-chatgpt-web/chatgpt-session.ts";
+import {
+  chatGptWebTraceId,
+  createChatGptWebAdapter,
+} from "../vendor/codex-chatgpt-web/adapters/chatgpt-web/index.ts";
 import { ChatGptBrowserWorker } from "../vendor/codex-chatgpt-web/adapters/chatgpt-web/browser-worker.ts";
 import {
-  browserLoginStateExists,
+  storedBrowserLoginCapabilities,
   inspectBrowserLoginCapabilities,
 } from "../vendor/codex-chatgpt-web/browser-login.ts";
 import { extractChatGptTurnIdentity } from "../vendor/codex-chatgpt-web/adapters/chatgpt-web/environment.ts";
@@ -34,7 +59,14 @@ import type {
   CodexProviderConfig,
 } from "../vendor/codex-chatgpt-web/types.ts";
 import { BaseExecutor, type ExecuteInput, type ExecutorExecuteResult } from "./base.ts";
-import { reasoningEffortOf, requireChatGptWebCodexRoute } from "./chatgpt-web-codex/models.ts";
+import {
+  IncompatibleChatGptWebCodexEffortError,
+  reasoningEffortOf,
+  readCodexWebModelCatalog,
+  resolveCodexWebPickerRoute,
+  resolveCodexWebPickerRouteWithRefresh,
+  validateCodexWebPickerEffort,
+} from "./chatgpt-web-codex/models.ts";
 import {
   connectionRuntimePaths,
   ensureConnectionStorageStateFromCredential,
@@ -44,7 +76,6 @@ import {
   decodeChatGptWebCodexSecrets,
   encodeChatGptWebCodexSecrets,
 } from "./chatgpt-web-codex/credentials.ts";
-import { ensureTunnelRuntimeReady } from "./chatgpt-web-codex/tunnelClient.ts";
 import { trackChatGptWebCodexRuntime } from "./chatgpt-web-codex/runtime.ts";
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
@@ -58,7 +89,12 @@ function errorResponse(status: number, message: unknown, code = "chatgpt_web_cod
   return new Response(
     JSON.stringify(
       buildErrorBody(status, sanitizeErrorMessage(message), undefined, {
-        type: status >= 500 ? "provider_error" : "invalid_request_error",
+        type:
+          status === 429
+            ? "rate_limit_error"
+            : status >= 500
+              ? "provider_error"
+              : "invalid_request_error",
         code,
       })
     ),
@@ -66,10 +102,17 @@ function errorResponse(status: number, message: unknown, code = "chatgpt_web_cod
   );
 }
 
+export function chatGptWebCodexQuotaResponse(message: string): Response {
+  const response = errorResponse(429, message, "rate_limit_exceeded");
+  const retryAfterMs = parseWebQuotaRetryDelayMs(message);
+  if (retryAfterMs) response.headers.set("Retry-After", String(Math.ceil(retryAfterMs / 1000)));
+  return response;
+}
+
 function wrapped(response: Response, body: unknown): ExecutorExecuteResult {
   return {
     response,
-    url: "https://chatgpt.com/?temporary-chat=true",
+    url: CHATGPT_TEMPORARY_CHAT_URL,
     headers: {},
     transformedBody: body,
     transport: "chatgpt-web-browser",
@@ -86,6 +129,11 @@ function nativeBody(body: unknown): Record<string, unknown> {
   const source = record(body);
   const copy = { ...source };
   delete copy._nativeCodexPassthrough;
+  if (typeof copy.input === "string") {
+    copy.input = [{ type: "message", role: "user", content: copy.input }];
+  } else if (copy.input && typeof copy.input === "object" && !Array.isArray(copy.input)) {
+    copy.input = [copy.input];
+  }
   return copy;
 }
 
@@ -114,6 +162,7 @@ export function detectChromeExecutable(explicit?: string): string | undefined {
   const operatorChoices = [
     process.env.CHATGPT_WEB_CODEX_CHROME_PATH,
     process.env.CHROME_PATH,
+    "/usr/bin/patchright-chromium",
     "/usr/bin/google-chrome",
     "/usr/bin/google-chrome-stable",
     "/usr/bin/chromium",
@@ -140,12 +189,16 @@ export function detectChromeExecutable(explicit?: string): string | undefined {
   return candidates.find((candidate) => existsSync(candidate));
 }
 
-function responseStateNamespace(connectionId: string, parsed: CodexParsedRequest): string {
+function responseStateNamespace(
+  connectionId: string,
+  parsed: CodexParsedRequest,
+  headers?: Record<string, string> | null
+): string {
   const identity = extractChatGptTurnIdentity(parsed);
   if (!identity.threadId || !identity.turnId) {
     throw new Error("Native Codex thread_id and turn_id are required");
   }
-  return `${connectionId}:${identity.threadId}:${identity.turnId}`;
+  return JSON.stringify([connectionId, webConversationCaller(headers), identity.threadId]);
 }
 
 function itemType(value: unknown): string {
@@ -188,69 +241,51 @@ export function resolveChatGptWebCodexPreviousResponse(
   return { body: next, ok: true };
 }
 
-function toolModeRequired(parsed: CodexParsedRequest): boolean {
-  if (parsed.options.toolChoice === "none") return false;
-  return (parsed.context.tools?.length ?? 0) > 0;
-}
-
 function buildProviderConfig(
   input: ExecuteInput,
   parsed: CodexParsedRequest,
-  storageStatePath: string,
-  connectionId: string
+  route: ReturnType<typeof resolveCodexWebPickerRoute>,
+  storageStatePath: string | undefined,
+  connectionId: string,
+  authenticatedBrowser?: WebAccountSession
 ): CodexProviderConfig {
   const data = record(input.credentials.providerSpecificData);
-  const route = requireChatGptWebCodexRoute(input.model);
   const paths = connectionRuntimePaths(connectionId);
   const cdpEndpoint =
     configuredString(data, "browserCdpEndpoint") ?? process.env.CHATGPT_WEB_CODEX_CDP_URL;
   const chromeExecutablePath = detectChromeExecutable(
     configuredString(data, "chromeExecutablePath")
   );
-  if (!chromeExecutablePath && !cdpEndpoint) {
-    throw new Error("No supported Chrome or Chromium executable was found");
-  }
 
-  const solAvailable = data.solAvailable !== false;
-  const proAvailable = data.proAvailable === true;
-  if (route.sol !== solAvailable) {
-    throw new Error(
-      route.sol
-        ? "ChatGPT Sol models are not available for this Luna-only connection"
-        : "ChatGPT Luna models are only available for Luna-only connections"
-    );
-  }
-  if (route.pro && !proAvailable) {
-    throw new Error(`${route.id} is not available for this non-Pro connection`);
-  }
-
-  const hasTools = toolModeRequired(parsed);
-  const connector =
-    configuredString(data, "connectorName", "appName") ??
-    (process.env.CHATGPT_WEB_CODEX_CONNECTOR_NAME?.trim() || CHATGPT_WEB_CODEX_CONNECTOR_NAME);
-
-  parsed.modelId = route.backendModel;
-  parsed.options.reasoning = route.effort;
+  // The legacy compiler's transport ceilings remain conservative. The actual web
+  // model and effort are selected and read back independently on the browser turn.
+  const solAvailable = !route.modelId.endsWith("-luna");
+  const accountingModel = solAvailable ? "gpt-5.6-sol" : "gpt-5.6-luna";
+  parsed.modelId = accountingModel;
+  parsed.options.reasoning = "low";
 
   return {
     adapter: "chatgpt-web",
     baseUrl: "https://chatgpt.com",
-    defaultModel: route.backendModel,
-    models: [route.backendModel],
+    defaultModel: accountingModel,
+    models: [accountingModel],
     chatgptWeb: {
-      appName: connector,
-      storageStatePath,
+      appName: CHATGPT_WEB_CODEX_CONNECTOR_NAME,
+      ...(storageStatePath ? { storageStatePath } : {}),
+      ...(authenticatedBrowser ? { authenticatedBrowser } : {}),
       ...(chromeExecutablePath ? { chromeExecutablePath } : {}),
-      ...(cdpEndpoint ? { cdpEndpoint } : {}),
+      ...(cdpEndpoint && !authenticatedBrowser ? { cdpEndpoint } : {}),
       brokerSocketPath: paths.brokerSocketPath,
       threadEnvironmentStatePath: paths.threadEnvironmentStatePath,
       lunaCheckpointStatePath: paths.lunaCheckpointStatePath,
-      headed: CHATGPT_WEB_CODEX_RUNTIME_HEADED,
-      localToolsEnabled: hasTools,
+      headed: chatGptWebCodexRuntimeHeaded(),
+      localToolsEnabled: false,
+      textTools: true,
+      conversationScope: JSON.stringify([paths.root, route.modelId, route.effort]),
+      codexPickerSelection: { modelId: route.modelId, effort: route.effort },
       solAvailable,
-      proAvailable,
-      experimentalBiggerContext: data.experimentalBiggerContext === true,
-      autoApproveToolCalls: hasTools,
+      proAvailable: false,
+      autoApproveToolCalls: false,
     },
   };
 }
@@ -278,6 +313,7 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
   }
 
   override async execute(input: ExecuteInput): Promise<ExecutorExecuteResult> {
+    let login: Awaited<ReturnType<typeof borrowWebAccount>> | undefined;
     try {
       const body = record(input.body);
       if (
@@ -315,17 +351,26 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
           input.body
         );
       }
-      const secrets = decodeChatGptWebCodexSecrets(encodedCredentials);
+      if (isLegacySessWebAccountCredential(this.provider, encodedCredentials)) {
+        return wrapped(
+          errorResponse(401, WEB_ACCOUNT_MIGRATION_MESSAGE, "web_account_migration_required"),
+          input.body
+        );
+      }
+      const useAccountLogin = isWebAccountCredential(encodedCredentials);
+      const secrets = useAccountLogin ? {} : decodeChatGptWebCodexSecrets(encodedCredentials);
 
       const initialBody = nativeBody(input.body);
+      const requestedEffort = reasoningEffortOf(initialBody);
+      validateCodexWebPickerEffort(input.model, requestedEffort);
       const initialParsed = parseRequest(initialBody);
-      const namespace = responseStateNamespace(connectionId, initialParsed);
+      const namespace = responseStateNamespace(connectionId, initialParsed, input.clientHeaders);
       const resolvedPrevious = resolveChatGptWebCodexPreviousResponse(initialBody, namespace);
       if (!resolvedPrevious.ok) {
         return wrapped(
           errorResponse(
             409,
-            "previous_response_id does not belong to this verified Codex turn",
+            "previous_response_id does not belong to this verified Codex thread",
             "invalid_previous_response_binding"
           ),
           initialBody
@@ -333,124 +378,215 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
       }
       const expandedBody = resolvedPrevious.body;
       const parsed = parseRequest(expandedBody);
-      responseStateNamespace(connectionId, parsed);
 
-      const route = requireChatGptWebCodexRoute(input.model);
-      const explicitEffort = reasoningEffortOf(initialBody);
-      const normalizedEffort = explicitEffort === "ultra" ? "max" : explicitEffort;
-      if (normalizedEffort && normalizedEffort !== route.effort) {
-        return wrapped(
-          errorResponse(
-            400,
-            `Requested reasoning effort ${explicitEffort} is incompatible with model ${route.id}`,
-            "incompatible_reasoning_effort"
-          ),
-          initialBody
-        );
-      }
-
-      const storageStatePath = ensureConnectionStorageStateFromCredential(connectionId, secrets);
-      const providerData = record(input.credentials.providerSpecificData);
-      const cdpEndpoint =
-        configuredString(providerData, "browserCdpEndpoint") ??
-        process.env.CHATGPT_WEB_CODEX_CDP_URL;
+      const providerData = { ...record(input.credentials.providerSpecificData) };
       const chromeExecutablePath = detectChromeExecutable(
         configuredString(providerData, "chromeExecutablePath")
       );
-      if (!chromeExecutablePath && !cdpEndpoint) {
-        throw new Error("No supported Chrome or Chromium executable was found");
-      }
-      const runtimePaths = connectionRuntimePaths(connectionId);
-      const loginConfig = {
-        mode: "browser-only" as const,
-        appName:
-          configuredString(providerData, "connectorName", "appName") ??
-          CHATGPT_WEB_CODEX_CONNECTOR_NAME,
-        ...(chromeExecutablePath ? { chromeExecutablePath } : {}),
-        ...(cdpEndpoint ? { cdpEndpoint } : {}),
-        storageStatePath,
-        brokerSocketPath: runtimePaths.brokerSocketPath,
-        headed: CHATGPT_WEB_CODEX_RUNTIME_HEADED,
-        proAvailable: providerData.proAvailable === true,
-        autoApproveToolCalls: false,
-      };
-      if (!browserLoginStateExists(loginConfig)) {
-        const capabilities = await inspectBrowserLoginCapabilities(loginConfig);
-        providerData.solAvailable = capabilities.solAvailable;
-        providerData.proAvailable = capabilities.proAvailable;
+      const loginOptions = { chromeExecutablePath };
+      let catalog = readCodexWebModelCatalog(providerData.codexWebModels);
+      let inspectedPicker = false;
+      const rememberCatalog = async (models: typeof catalog) => {
+        providerData.codexWebModels = models;
+        providerData.solAvailable = models.some(({ id }) => id.endsWith("-sol"));
+        providerData.proAvailable = models.some(({ efforts }) => efforts.includes("max"));
         providerData.browserVerified = true;
-        if (chromeExecutablePath) providerData.chromeExecutablePath = chromeExecutablePath;
-        if (cdpEndpoint) providerData.browserCdpEndpoint = cdpEndpoint;
-        await input.onCredentialsRefreshed?.({
-          providerSpecificData: {
-            ...record(input.credentials.providerSpecificData),
-            solAvailable: capabilities.solAvailable,
-            proAvailable: capabilities.proAvailable,
-            browserVerified: true,
-            ...(chromeExecutablePath ? { chromeExecutablePath } : {}),
-            ...(cdpEndpoint ? { browserCdpEndpoint: cdpEndpoint } : {}),
-          },
-        });
-      }
-      const routeUsesTools = toolModeRequired(parsed);
-      if (routeUsesTools) {
-        const tunnelId =
-          configuredString(providerData, "tunnelId") ??
-          process.env.CHATGPT_WEB_CODEX_TUNNEL_ID?.trim();
-        const runtimeKey = secrets.runtimeKey ?? process.env.CHATGPT_WEB_CODEX_RUNTIME_KEY?.trim();
-        if (!tunnelId || !runtimeKey) {
-          throw new Error("ChatGPT Web (Codex) tools require Tunnel-ID and Runtime-Key");
+        await input.onCredentialsRefreshed?.({ providerSpecificData: providerData });
+        return models;
+      };
+      let refreshCatalog: () => Promise<typeof catalog>;
+      let storageStatePath: string | undefined;
+      if (useAccountLogin) {
+        refreshCatalog = async () => {
+          const models = await withWebAccountPage(
+            "chatgpt-web-codex",
+            connectionId,
+            encodedCredentials,
+            loginOptions,
+            async (page) => {
+              await page.goto("https://chatgpt.com/", {
+                waitUntil: "domcontentloaded",
+                timeout: 25_000,
+              });
+              await assertWebAccountPageSignedIn(page, "chatgpt-web-codex");
+              return readChatGptCodexPicker(page);
+            }
+          );
+          return rememberCatalog(models);
+        };
+      } else {
+        const storedStatePath = ensureConnectionStorageStateFromCredential(connectionId, secrets);
+        storageStatePath = storedStatePath;
+        const cdpEndpoint =
+          configuredString(providerData, "browserCdpEndpoint") ??
+          process.env.CHATGPT_WEB_CODEX_CDP_URL;
+        const runtimePaths = connectionRuntimePaths(connectionId);
+        const loginConfig = {
+          regularChat: true,
+          appName:
+            configuredString(providerData, "connectorName", "appName") ??
+            CHATGPT_WEB_CODEX_CONNECTOR_NAME,
+          ...(chromeExecutablePath ? { chromeExecutablePath } : {}),
+          ...(cdpEndpoint ? { cdpEndpoint } : {}),
+          storageStatePath: storedStatePath,
+          brokerSocketPath: runtimePaths.brokerSocketPath,
+          headed: chatGptWebCodexRuntimeHeaded(),
+          proAvailable: providerData.proAvailable === true,
+          autoApproveToolCalls: false,
+        };
+        const stored = storedBrowserLoginCapabilities(loginConfig);
+        refreshCatalog = async () => {
+          const capabilities = await inspectBrowserLoginCapabilities(loginConfig);
+          return rememberCatalog(readCodexWebModelCatalog(capabilities.codexWebModels));
+        };
+        if (!catalog.length || stored.solAvailable === undefined) {
+          const storedCatalog = readCodexWebModelCatalog(stored.codexWebModels);
+          if (storedCatalog.length) {
+            catalog = await rememberCatalog(storedCatalog);
+          } else {
+            catalog = await refreshCatalog();
+            inspectedPicker = true;
+          }
         }
-        await ensureTunnelRuntimeReady({
-          tunnelId,
-          runtimeKey,
-          brokerSocketPath: connectionRuntimePaths(connectionId).brokerSocketPath,
-        });
       }
-      const provider = buildProviderConfig(
-        {
-          ...input,
-          credentials: { ...input.credentials, providerSpecificData: providerData },
-        },
-        parsed,
-        storageStatePath,
-        connectionId
-      );
-      const adapter = createChatGptWebAdapter(provider);
-      const worker = ChatGptBrowserWorker.forProvider(provider);
-      trackChatGptWebCodexRuntime(worker, connectionRuntimePaths(connectionId).brokerSocketPath);
+      const route = inspectedPicker
+        ? resolveCodexWebPickerRoute(input.model, requestedEffort, catalog)
+        : await resolveCodexWebPickerRouteWithRefresh(
+            input.model,
+            requestedEffort,
+            catalog,
+            refreshCatalog
+          );
+      if (useAccountLogin) {
+        login = await borrowWebAccount(
+          "chatgpt-web-codex",
+          connectionId,
+          encodedCredentials,
+          loginOptions
+        );
+      }
       const maps = toolMaps(parsed);
       const events = new AsyncEventQueue<AdapterEvent>();
       const incoming = {
         headers: headersFromRecord(input.clientHeaders),
         abortSignal: input.signal ?? undefined,
       };
+      let traceId: string;
+      const makeAdapter = () => {
+        const provider = buildProviderConfig(
+          {
+            ...input,
+            credentials: { ...input.credentials, providerSpecificData: providerData },
+          },
+          parsed,
+          route,
+          storageStatePath,
+          connectionId,
+          login
+        );
+        const worker = ChatGptBrowserWorker.forProvider(provider);
+        trackChatGptWebCodexRuntime(
+          worker,
+          connectionRuntimePaths(connectionId).brokerSocketPath,
+          login?.browser
+        );
+        traceId = chatGptWebTraceId(provider, parsed, incoming.headers);
+        return createChatGptWebAdapter(provider);
+      };
+      const adapter = makeAdapter();
+      const warnTurnFailure = (event: Extract<AdapterEvent, { type: "error" }>) => {
+        if (event.status === 499 || input.signal?.aborted) return;
+        const message = sanitizeErrorMessage(event.message);
+        const detail = JSON.stringify({
+          traceId,
+          model: route.id,
+          correlationId: input.correlationId ?? undefined,
+          code: event.code,
+          status: event.status,
+          message,
+        });
+        if (input.log?.warn) input.log.warn("CHATGPT_WEB_CODEX", detail);
+        else console.warn("[CHATGPT_WEB_CODEX]", detail);
+      };
+      let emittedOutput = false;
+      const emit = (event: AdapterEvent) => {
+        if (event.type !== "heartbeat") emittedOutput = true;
+        if (event.type === "error") warnTurnFailure(event);
+        events.push(event);
+      };
       const run = async () => {
         try {
-          await adapter.runTurn(parsed, incoming, (event) => events.push(event));
+          try {
+            await adapter.runTurn(parsed, incoming, emit);
+          } catch (error) {
+            // The adapter preserves this error type only before activating Send.
+            if (
+              !login ||
+              !(error instanceof WebAccountLoginError) ||
+              emittedOutput ||
+              input.signal?.aborted
+            )
+              throw error;
+            login.invalidate();
+            await login.release();
+            login = undefined;
+            login = await borrowWebAccount(
+              "chatgpt-web-codex",
+              connectionId,
+              encodedCredentials,
+              loginOptions
+            );
+            input.signal?.throwIfAborted();
+            await makeAdapter().runTurn(parsed, incoming, emit);
+          }
         } catch (error) {
           const message = sanitizeErrorMessage(error instanceof Error ? error.message : error);
-          const status = drainAwareFailureStatus(502);
-          events.push({
+          const adapterError = error instanceof ChatGptWebAdapterError ? error : undefined;
+          const launchError = error instanceof ChatGptBrowserLaunchError ? error : undefined;
+          const loginFailed = error instanceof WebAccountLoginError;
+          if (loginFailed) login?.invalidate();
+          const status = drainAwareFailureStatus(
+            launchError
+              ? CHATGPT_BROWSER_LAUNCH_STATUS
+              : loginFailed
+                ? 401
+                : (adapterError?.status ?? 502)
+          );
+          emit({
             type: "error",
             message,
             status,
-            errorType: status === 499 ? "client_disconnected" : "provider_error",
-            code: status === 499 ? "client_disconnected" : "chatgpt_web_codex_turn_failed",
+            errorType:
+              status === 499
+                ? "client_disconnected"
+                : loginFailed
+                  ? "authentication_error"
+                  : (adapterError?.errorType ?? "provider_error"),
+            code:
+              status === 499
+                ? "client_disconnected"
+                : launchError
+                  ? CHATGPT_BROWSER_LAUNCH_FAILED
+                  : loginFailed
+                    ? error.code
+                    : (adapterError?.code ?? "chatgpt_web_codex_turn_failed"),
+            ...(status !== 499 && launchError ? { browserLaunchError: launchError } : {}),
           });
         } finally {
           try {
-            const storageState = readConnectionStorageState(storageStatePath);
-            const refreshed = encodeChatGptWebCodexSecrets({
-              storageState,
-              runtimeKey: secrets.runtimeKey,
-            });
-            // Keep imported cookie rows editable via their original credential field.
-            await input.onCredentialsRefreshed?.(
-              apiKey
-                ? { apiKey: refreshed }
-                : { providerSpecificData: { ...providerData, cookie: refreshed } }
-            );
+            if (storageStatePath) {
+              const storageState = readConnectionStorageState(storageStatePath);
+              const refreshed = encodeChatGptWebCodexSecrets({
+                storageState,
+                runtimeKey: secrets.runtimeKey,
+              });
+              // Keep imported cookie rows editable via their original credential field.
+              await input.onCredentialsRefreshed?.(
+                apiKey
+                  ? { apiKey: refreshed }
+                  : { providerSpecificData: { ...providerData, cookie: refreshed } }
+              );
+            }
           } catch (refreshError) {
             input.log?.warn?.(
               "CHATGPT_WEB_CODEX",
@@ -458,8 +594,10 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
                 refreshError instanceof Error ? refreshError.message : refreshError
               )
             );
+          } finally {
+            await login?.release();
+            events.close();
           }
-          events.close();
         }
       };
 
@@ -478,6 +616,31 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
           // provider ill health. gracefulShutdown.cleanup() stops this runtime via
           // stopChatGptWebCodexRuntime(); see open-sse/utils/drainStatus.ts.
           return wrapped(canonicalErrorResponse(499, drainFailure.message), expandedBody);
+        }
+        const launchFailure = collected.find(
+          (event) => event.type === "error" && event.browserLaunchError
+        );
+        if (launchFailure?.type === "error" && launchFailure.browserLaunchError) {
+          return wrapped(
+            errorResponse(
+              CHATGPT_BROWSER_LAUNCH_STATUS,
+              launchFailure.browserLaunchError.message,
+              CHATGPT_BROWSER_LAUNCH_FAILED
+            ),
+            expandedBody
+          );
+        }
+        const loginFailure = collected.find(
+          (event) => event.type === "error" && event.code === "web_account_login_required"
+        );
+        if (loginFailure?.type === "error") {
+          return wrapped(errorResponse(401, loginFailure.message, loginFailure.code), expandedBody);
+        }
+        const quotaFailure = collected.find(
+          (event) => event.type === "error" && event.status === 429
+        );
+        if (quotaFailure?.type === "error") {
+          return wrapped(chatGptWebCodexQuotaResponse(quotaFailure.message), expandedBody);
         }
         const response = buildResponseJSON(collected, input.model, {
           hideThinkingSummary: parsed.options.hideThinkingSummary,
@@ -511,14 +674,34 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
       );
       return wrapped(new Response(stream, { status: 200, headers: SSE_HEADERS }), expandedBody);
     } catch (error) {
-      input.log?.warn?.(
-        "CHATGPT_WEB_CODEX",
-        sanitizeErrorMessage(error instanceof Error ? error.message : error)
-      );
-      return wrapped(
-        errorResponse(400, error instanceof Error ? error.message : error),
-        input.body
-      );
+      await login?.release();
+      if (error instanceof DOMException && error.name === "AbortError" && isInstanceDraining()) {
+        return wrapped(canonicalErrorResponse(499, error.message), input.body);
+      }
+      if (error instanceof WebAccountLoginError) {
+        return wrapped(errorResponse(401, error.message, error.code), input.body);
+      }
+      if (error instanceof ChatGptWebAdapterError) {
+        return wrapped(errorResponse(error.status, error.message, error.code), input.body);
+      }
+      if (error instanceof ChatGptBrowserLaunchError) {
+        const status = drainAwareFailureStatus(CHATGPT_BROWSER_LAUNCH_STATUS);
+        if (status === 499) {
+          return wrapped(canonicalErrorResponse(status, error.message), input.body);
+        }
+        input.log?.warn?.("CHATGPT_WEB_CODEX", error.message);
+        return wrapped(
+          errorResponse(status, error.message, CHATGPT_BROWSER_LAUNCH_FAILED),
+          input.body
+        );
+      }
+      const message = error instanceof Error ? error.message : error;
+      const code =
+        error instanceof IncompatibleChatGptWebCodexEffortError
+          ? "incompatible_reasoning_effort"
+          : undefined;
+      input.log?.warn?.("CHATGPT_WEB_CODEX", sanitizeErrorMessage(message));
+      return wrapped(errorResponse(400, message, code), input.body);
     }
   }
 }

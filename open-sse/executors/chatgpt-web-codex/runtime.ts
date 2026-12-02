@@ -1,3 +1,4 @@
+import type { Browser } from "playwright-core";
 import { ChatGptBrowserWorker } from "../../vendor/codex-chatgpt-web/adapters/chatgpt-web/browser-worker.ts";
 import { TurnBroker } from "../../vendor/codex-chatgpt-web/adapters/chatgpt-web/turn-broker.ts";
 import { chatGptTurnSessions } from "../../vendor/codex-chatgpt-web/adapters/chatgpt-web/turn-execution.ts";
@@ -9,9 +10,13 @@ const activeBrokers = new Set<TurnBroker>();
 
 export function trackChatGptWebCodexRuntime(
   worker: ChatGptBrowserWorker,
-  brokerSocketPath: string
+  brokerSocketPath: string,
+  ephemeralBrowser?: Browser
 ): void {
-  activeWorkers.add(worker);
+  if (!activeWorkers.has(worker)) {
+    activeWorkers.add(worker);
+    ephemeralBrowser?.once("disconnected", () => activeWorkers.delete(worker));
+  }
   activeBrokers.add(TurnBroker.forSocket(brokerSocketPath));
 }
 

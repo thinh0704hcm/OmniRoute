@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Codex Web gateway fixture</title>
+  <button aria-haspopup="menu" aria-expanded="false">GPT-6.2 Astra</button>
+  <main data-app-shell-active-page="true">
+    <div data-rail-chat-transcript="true"></div>
+    <button
+      id="model-trigger"
+      aria-haspopup="menu"
+      aria-expanded="false"
+    >
+      GPT-6.2 Sol
+    </button>
+    <button aria-haspopup="menu" aria-expanded="false">More actions</button>
+    <div id="model-menu" role="menu" hidden>
+      <button role="menuitemradio" aria-checked="true">GPT-6.2 Sol</button>
+    </div>
+    <button
+      id="effort-trigger"
+      aria-haspopup="menu"
+      aria-controls="effort-menu"
+      aria-expanded="false"
+    >
+      Reasoning effort
+    </button>
+    <div id="effort-menu" role="menu" hidden>
+      <button role="menuitemradio" aria-checked="true">Low</button>
+      <button role="menuitemradio" aria-checked="false">Medium</button>
+    </div>
+    <div
+      role="textbox"
+      contenteditable="true"
+      data-codex-composer="true"
+      style="min-height: 24px"
+    ></div>
+    <button id="send" type="button">Send</button>
+  </main>
+  <template id="turn">
+    <div data-virtualized-turn>
+      <div data-local-conversation-user-anchor="true">
+        <div data-user-message-bubble="true"></div>
+      </div>
+      <div data-local-conversation-final-assistant="true">
+        <div>
+          <div data-markdown-text-style="assistant-message"></div>
+          <button type="button" aria-label="Copy">Copy</button>
+        </div>
+      </div>
+    </div>
+  </template>
+  <script>
+    const localConversation = "/local/01234567-1234-1234-1234-0123456789ab";
+    const transcript = document.querySelector("[data-rail-chat-transcript]");
+    const composer = document.querySelector("[data-codex-composer]");
+    const template = document.querySelector("#turn");
+    const turns =
+      location.pathname === localConversation
+        ? JSON.parse(localStorage.getItem("fixture-turns") || "[]")
+        : [];
+
+    function renderTurn(turn, index) {
+      const fragment = template.content.cloneNode(true);
+      const user = fragment.querySelector("[data-local-conversation-user-anchor]");
+      const assistant = fragment.querySelector(
+        "[data-local-conversation-final-assistant]"
+      ).firstElementChild;
+      for (const [element, messageId] of [
+        [user, "user-" + index],
+        [assistant, "assistant-" + index],
+      ]) {
+        element.setAttribute("data-history-message-id", messageId);
+        element.setAttribute("data-content-search-unit-key", index + ":" + messageId);
+      }
+      user.querySelector("[data-user-message-bubble]").textContent = turn.prompt;
+      const body = assistant.querySelector("[data-markdown-text-style]");
+      if (turn.call) {
+        const block = document.createElement("pre");
+        const code = document.createElement("code");
+        code.className = "language-text";
+        code.textContent = turn.call;
+        block.append(code);
+        body.append(block);
+      } else {
+        const paragraph = document.createElement("p");
+        paragraph.textContent = turn.answer;
+        body.append(paragraph);
+      }
+      transcript.append(fragment);
+    }
+
+    turns.forEach(renderTurn);
+    const modelTrigger = document.querySelector("#model-trigger");
+    for (const trigger of document.querySelectorAll("#model-trigger, [aria-controls]")) {
+      const menuId = trigger === modelTrigger ? "model-menu" : trigger.getAttribute("aria-controls");
+      const menu = document.getElementById(menuId);
+      trigger.onclick = () => {
+        menu.hidden = !menu.hidden;
+        trigger.setAttribute("aria-expanded", String(!menu.hidden));
+      };
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+          menu.hidden = true;
+          trigger.setAttribute("aria-expanded", "false");
+        }
+      });
+    }
+
+    for (const effort of document.querySelectorAll("#effort-menu button")) {
+      effort.onclick = () => {
+        document
+          .querySelector('#effort-menu [aria-checked="true"]')
+          ?.setAttribute("aria-checked", "false");
+        effort.setAttribute("aria-checked", "true");
+        document.querySelector("#effort-menu").hidden = true;
+        document.querySelector("#effort-trigger").setAttribute("aria-expanded", "false");
+      };
+    }
+
+    document.querySelector("#send").onclick = async () => {
+      const prompt = composer.innerText;
+      const nonce = prompt.match(/"_nonce":\s*"([a-f0-9]+)"/)?.[1];
+      const effort = document.querySelector('#effort-menu [aria-checked="true"]').textContent;
+      await recordFixtureSend({ path: location.pathname, prompt, effort });
+      if (prompt.includes("FIXTURE_NO_ACCEPTANCE")) return;
+
+      const answer = turns.length
+        ? prompt.includes("7341")
+          ? "7341"
+          : "Fixture did not receive the tool result"
+        : "Fixture ready";
+      const turn = { prompt, answer };
+      if (location.pathname === "/" && prompt.includes("FIXTURE_USE_TOOL")) {
+        turn.call =
+          "<tool>" +
+          JSON.stringify({
+            name: "fixture_number",
+            arguments: {},
+            _nonce: nonce,
+          }) +
+          "</tool>";
+      }
+      if (location.pathname === "/") history.pushState(null, "", localConversation);
+      renderTurn(turn, turns.length);
+      turns.push(turn);
+      localStorage.setItem("fixture-turns", JSON.stringify(turns));
+      composer.textContent = "";
+    };
+  </script>
+</html>

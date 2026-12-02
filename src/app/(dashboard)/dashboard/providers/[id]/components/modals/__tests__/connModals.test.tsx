@@ -368,6 +368,35 @@ describe("conn-modals (Phase 1c extraction)", () => {
     expect(c.querySelector('[role="dialog"]')).not.toBeNull();
   });
 
+  it("defaults Gemini to blank account fields and saves without replacing the stored login", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const c = renderModal(
+      <EditConnectionModal
+        isOpen
+        connection={{
+          id: "conn-gemini",
+          name: "Gemini",
+          provider: "gemini-web-task",
+          authType: "apikey",
+          priority: 1,
+        }}
+        providerId="gemini-web-task"
+        onSave={onSave}
+        onClose={vi.fn()}
+      />
+    );
+    expect(c.textContent).toContain("Edit account sign-in");
+    expect(c.textContent).toContain("approve the sign-in on your phone");
+    expect(c.textContent).not.toContain("Required cookie:");
+    expect(c.querySelector<HTMLInputElement>('input[type="email"]')?.value).toBe("");
+    const save = Array.from(c.querySelectorAll("button")).find(
+      (button) => button.textContent === "providers.save"
+    );
+    await act(async () => save?.click());
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0][0]).not.toHaveProperty("apiKey");
+  });
+
   it("EditConnectionModal renders the API key value returned by the provider connection API", () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     const fullApiKey = "test-provider-key-full-1234567890abcdef78b9";

@@ -11,9 +11,8 @@
 # This smoke takes Bun from the build base image, replays the full runtime-os stage, then runs the
 # runner-web instructions without its ENTRYPOINT. It builds a throwaway image on a Docker host
 # (default: the .113 build VPS over ssh; set PREFLIGHT_DOCKER_HOST="" to build locally). The checkout's
-# complete Playwright packages populate a mock builder. The runtime gets only the traced Playwright
-# files and playwright-core. As the bun user it launches Chromium headless, headed under a private
-# Xvfb, and through /usr/bin/chromium.
+# browser packages populate a mock builder. As the bun user it launches Chromium headless,
+# headed under a private Xvfb, through /usr/bin/chromium, and with Patchright.
 #
 # Usage: scripts/release/preflight-bun-apt-smoke.sh [Dockerfile.bun]
 # Env:   PREFLIGHT_DOCKER_HOST  ssh target with Docker (default root@192.168.0.113); "" = local docker
@@ -42,7 +41,7 @@ STAGE=$(awk '
 ' "$DOCKERFILE")
 [ -n "$STAGE" ] || { echo "runner-web stage not found in $DOCKERFILE" >&2; exit 2; }
 
-for pkg in playwright playwright-core; do
+for pkg in playwright playwright-core patchright patchright-core; do
   [ -f "$ROOT/node_modules/$pkg/package.json" ] || {
     echo "node_modules/$pkg missing — run npm ci first" >&2
     exit 2
@@ -51,15 +50,17 @@ done
 
 rm -rf "$CTX"
 mkdir -p "$CTX/node_modules"
-cp -rL "$ROOT/node_modules/playwright" "$ROOT/node_modules/playwright-core" "$CTX/node_modules/"
+for pkg in playwright playwright-core patchright patchright-core; do
+  cp -rL "$ROOT/node_modules/$pkg" "$CTX/node_modules/"
+done
 
 cat > "$CTX/probe.cjs" <<'PROBE'
-// Launches Chromium the three ways the app does; any failure exits 1.
+// Launches both browsers used by the app. Any failure exits 1.
 const { spawn } = require("node:child_process");
 const { chromium } = require("/app/node_modules/playwright-core");
 
-async function launch(label, options) {
-  const browser = await chromium.launch({ args: ["--no-sandbox"], ...options });
+async function launch(label, options, driver = chromium) {
+  const browser = await driver.launch({ args: ["--no-sandbox"], ...options });
   const page = await (await browser.newContext()).newPage();
   await page.setContent("<title>ok</title>");
   if ((await page.title()) !== "ok") throw new Error(`${label}: page did not render`);
@@ -74,6 +75,12 @@ async function launch(label, options) {
     await launch("headless", { headless: true });
     await launch("headed under Xvfb", { headless: false, env: { ...process.env, DISPLAY: ":99" } });
     await launch("/usr/bin/chromium", { headless: true, executablePath: "/usr/bin/chromium" });
+    const { chromium: patchright } = require("/app/node_modules/patchright");
+    await launch("Gemini Task Chromium", { headless: true, channel: "chromium" }, patchright);
+    await launch("Codex Web Chromium", {
+      headless: true,
+      executablePath: process.env.CHATGPT_WEB_CODEX_CHROME_PATH,
+    }, patchright);
   } finally {
     xvfb.kill();
   }
@@ -88,6 +95,8 @@ PROBE
   echo "FROM scratch AS builder"
   echo "COPY node_modules/playwright /opt/playwright/node_modules/playwright"
   echo "COPY node_modules/playwright-core /opt/playwright/node_modules/playwright-core"
+  echo "COPY node_modules/patchright /opt/patchright/node_modules/patchright"
+  echo "COPY node_modules/patchright-core /opt/patchright/node_modules/patchright-core"
   printf '%s\n' "$RUNTIME_OS"
   echo "FROM runtime-os"
   echo "WORKDIR /app"

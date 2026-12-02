@@ -1,3 +1,4 @@
+import { isWebAccountCredential } from "@omniroute/open-sse/utils/webAccountCredentials.ts";
 import { NextResponse } from "next/server";
 import { getSettings } from "@/lib/db/settings";
 import { getProviderConnections } from "@/lib/db/providers";
@@ -72,7 +73,12 @@ export async function GET(request: Request) {
     // Use destructuring (not delete) to avoid mutating a potentially cached object.
     const { password: _pw, requireLogin: _rl, ...safeSettings } = rawSettings;
 
-    const providerConnections = await getProviderConnections();
+    const providerConnections = (await getProviderConnections()).map((connection) => {
+      // Legacy JSON exports are plaintext. Keep account passwords and authenticator seeds in the encrypted credential store.
+      if (!isWebAccountCredential(connection.apiKey)) return connection;
+      const { apiKey: _login, ...withoutLogin } = connection;
+      return { ...withoutLogin, isActive: false };
+    });
     const providerNodes = await getCachedProviderNodes();
     const combosRaw = await getCombos();
     const apiKeys = await getClientApiKeys();

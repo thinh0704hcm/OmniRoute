@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import type { Browser, BrowserContext, BrowserContextOptions, Page } from "playwright-core";
+import type { Browser, BrowserContext, BrowserContextOptions } from "playwright-core";
 
 type Cookie = { name: string; value: string; domain: string };
 
@@ -38,7 +38,9 @@ async function assertPersistentAccountMatches(
   state: { omnirouteUserId: string; cookies: Cookie[] },
   currentCookies: Cookie[]
 ): Promise<void> {
-  const page = context.pages().find((page) => page.url().startsWith("https://chatgpt.com/"));
+  const page = context
+    .pages()
+    .find((page) => URL.parse(page.url())?.origin === "https://chatgpt.com");
   if (!page) throw new Error("Open ChatGPT in the dedicated browser before retrying");
   // Restored background tabs may defer their document and authentication requests.
   await page.bringToFront();
@@ -83,7 +85,9 @@ export async function openChatGptContext(
     assertMatchingChatGptSession(state.cookies, currentCookies);
   }
   if (typeof storageState === "string" && !state.omnirouteUserId) {
-    const page = context.pages().find((page) => page.url().startsWith("https://chatgpt.com/"));
+    const page = context
+      .pages()
+      .find((page) => URL.parse(page.url())?.origin === "https://chatgpt.com");
     if (!page) throw new Error("Open ChatGPT in the dedicated browser before retrying");
     // Restored background tabs may defer their document and authentication requests.
     await page.bringToFront();
@@ -108,32 +112,4 @@ export async function openChatGptContext(
     );
   }
   return context;
-}
-
-let persistentPageBusy = false;
-const leasedPages = new WeakSet<Page>();
-
-export function isPersistentChatGptPageBusy(): boolean {
-  return persistentPageBusy;
-}
-
-export function releasePersistentChatGptPage(page: Page): void {
-  if (leasedPages.delete(page)) persistentPageBusy = false;
-}
-
-export async function openChatGptPage(context: BrowserContext, persistent: boolean, lease = true) {
-  if (!persistent) return context.newPage();
-  const pages = context.pages().filter((page) => page.url().startsWith("https://chatgpt.com/"));
-  if (persistentPageBusy || pages.length !== 1) {
-    throw new Error("ChatGPT dedicated browser is busy or requires exactly one operator tab");
-  }
-  const page = pages[0];
-  if (!page.url().startsWith("https://chatgpt.com/")) {
-    throw new Error("Open ChatGPT in the dedicated browser before retrying");
-  }
-  if (lease) {
-    persistentPageBusy = true;
-    leasedPages.add(page);
-  }
-  return page;
 }

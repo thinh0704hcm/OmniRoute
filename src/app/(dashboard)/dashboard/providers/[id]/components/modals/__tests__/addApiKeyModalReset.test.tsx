@@ -8,6 +8,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { decodeWebAccountCredentials } from "@omniroute/open-sse/utils/webAccountCredentials.ts";
 import AddApiKeyModal from "../AddApiKeyModal";
 
 vi.mock("next/navigation", () => ({
@@ -75,6 +76,12 @@ function buttonByText(text: string): HTMLButtonElement | undefined {
   return Array.from(document.body.querySelectorAll("button")).find(
     (b) => b.textContent?.trim() === text
   );
+}
+
+function inputByLabel(label: string) {
+  return Array.from(document.body.querySelectorAll("label")).find((element) =>
+    element.textContent?.trim().startsWith(label)
+  )?.control as HTMLInputElement;
 }
 
 function closeAndReopen(render: (patch?: Partial<ModalProps>) => void, reopen = {}) {
@@ -179,5 +186,111 @@ describe("AddApiKeyModal resets its form between opens", () => {
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(apiKeyInput(container)?.value).toBe("sk-rejected-key");
     expect(container.textContent).toContain("upstream rejected the key");
+  });
+
+  it("defaults Codex to account sign-in and requires a 2FA secret before validating", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const { container } = mountModal({ provider: "chatgpt-web-codex", onSave });
+    expect(container.querySelector('[role="dialog"] h2')?.textContent).toMatch(/account sign-in/i);
+    expect(container.textContent).not.toContain("Required cookie:");
+    const password = inputByLabel("Password");
+    expect(password.type).toBe("password");
+    expect(password.autocomplete).toBe("off");
+    const value = 'dummy"pass\\word';
+    setFieldValue(inputByLabel("Email"), "test-account@example.invalid");
+    setFieldValue(password, value);
+    await act(async () => buttonByText("providers.save")?.click());
+    expect(fetch).not.toHaveBeenCalled();
+    setFieldValue(inputByLabel("2FA secret"), "A".repeat(16));
+    await act(async () => buttonByText("providers.save")?.click());
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(decodeWebAccountCredentials(onSave.mock.calls[0][0].apiKey).password).toBe(value);
+  });
+
+  it("offers the previous Codex cookie form and preserves its payload", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const { container } = mountModal({ provider: "chatgpt-web-codex", onSave });
+    expect(buttonByText("Session cookie instead")).toBeDefined();
+    act(() => buttonByText("Session cookie instead")?.click());
+    expect(container.textContent).toContain("Required cookie:");
+    setFieldValue(apiKeyInput(container) as HTMLInputElement, "Cookie: fixture-cookie");
+    await act(async () => buttonByText("providers.save")?.click());
+    expect(onSave.mock.calls[0][0].apiKey).toBe(
+      JSON.stringify({ version: 1, cookie: "fixture-cookie" })
+    );
+  });
+
+  it("submits web account bulk lines in order, stopping after a challenge", async () => {
+    const bulk = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ success: 1 }) })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          success: 0,
+          errors: [{ index: 0, message: "provider challenge", stop: true }],
+        }),
+      });
+    vi.stubGlobal("fetch", bulk);
+    const { container } = mountModal({ provider: "gemini-web-task" });
+    act(() => buttonByText("providers.bulkTabBulkAdd")?.click());
+    setFieldValue(
+      container.querySelector("textarea")!,
+      [
+        "first|first@example.invalid|dummy-one",
+        'second|login:{"account":"second@example.invalid","password":"dummy|two"}',
+        "third|third@example.invalid|dummy-three",
+      ].join("\n")
+    );
+    await act(async () => buttonByText("providers.bulkAddAllKeys")?.click());
+    expect(bulk).toHaveBeenCalledTimes(2);
+    const entries = bulk.mock.calls.map(([, req]) => JSON.parse(req.body).entries);
+    expect(entries.map((entry) => entry.map((item) => item.name))).toEqual([["first"], ["second"]]);
+    expect(decodeWebAccountCredentials(entries[1][0].apiKey).password).toBe("dummy|two");
+    const statuses = container.querySelector('ul[aria-live="polite"]')?.textContent;
+    expect(statuses).toContain("Line 2: failed");
+    expect(statuses).not.toContain("second@example.invalid");
+    expect(statuses).not.toContain("provider challenge");
+  });
+
+  it("waits for the first Gemini phone approval before sending the next bulk entry", async () => {
+    vi.useFakeTimers();
+    try {
+      let finishFirst!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finishFirst = resolve;
+      });
+      const accepted = { ok: true, json: async () => ({ success: 1 }) } as Response;
+      let started = 0;
+      const network = vi.fn((url: string) => {
+        if (url === "/api/providers/bulk")
+          return ++started === 1 ? pending : Promise.resolve(accepted);
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: "waiting_for_phone_approval", matchNumber: "42" }),
+        });
+      });
+      vi.stubGlobal("fetch", network);
+      const onClose = vi.fn();
+      const { container } = mountModal({ provider: "gemini-web-task", onClose });
+      act(() => buttonByText("providers.bulkTabBulkAdd")?.click());
+      setFieldValue(
+        container.querySelector("textarea")!,
+        ["first|first@example.invalid|dummy-one", "second|second@example.invalid|dummy-two"].join(
+          "\n"
+        )
+      );
+      await act(async () => buttonByText("providers.bulkAddAllKeys")?.click());
+      await act(async () => vi.advanceTimersByTimeAsync(1000));
+      expect(container.querySelector('[role="status"]')?.textContent).toContain("Match number: 42");
+      expect(started).toBe(1);
+      await act(async () => finishFirst(accepted));
+      expect(started).toBe(2);
+      expect(container.querySelector('[role="status"]')).toBeNull();
+      expect(container.querySelector("textarea")?.value).toBe("");
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

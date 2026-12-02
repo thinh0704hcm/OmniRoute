@@ -30,7 +30,9 @@ import {
   shouldExposeClaudeEffortVariants,
 } from "@omniroute/open-sse/utils/claudeEffortVariants.ts";
 import { getRegisteredProviderEffortBaseModelId } from "@omniroute/open-sse/utils/registeredEffortVariants.ts";
+import { isCodexWebPickerRouteCandidate } from "@omniroute/open-sse/executors/chatgpt-web-codex/models.ts";
 import { canGrandfatherProviderPrefix } from "@/lib/providers/providerPrefixCollision";
+import { CHATGPT_WEB_CODEX_PROVIDER_ID } from "@/shared/constants/chatgptWebCodex";
 import { getReservedProviderPrefixes } from "@/shared/constants/reservedProviderPrefixes";
 import { getProviderByAlias } from "@/shared/constants/providers";
 import { isDisableThinkingLevelVariantsEnabled } from "@/shared/utils/featureFlags";
@@ -461,6 +463,15 @@ async function lookupModelMeta(
   metadata: RuntimeModelMeta;
   available: boolean;
 }> {
+  // The selected account's browser picker validates Codex Web models and efforts at dispatch.
+  // The provider-wide model-sync snapshot can lag that picker or describe another account.
+  if (providerId === CHATGPT_WEB_CODEX_PROVIDER_ID) {
+    return {
+      modelId,
+      metadata: { apiFormat: "responses" },
+      available: isCodexWebPickerRouteCandidate(modelId),
+    };
+  }
   try {
     const [customModels, liveCatalog, compatOverrides] = await Promise.all([
       getCustomModels(providerId),

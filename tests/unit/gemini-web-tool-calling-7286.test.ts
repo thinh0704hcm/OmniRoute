@@ -186,31 +186,89 @@ function makeStreamGenerateRaw(text: string): string {
 interface FakePlaywrightResponse {
   url: () => string;
   text: () => Promise<string>;
+  request: () => { method: () => string };
+  status: () => number;
 }
 
 type FakeResponseHandler = (resp: FakePlaywrightResponse) => Promise<void>;
 
 async function withMockedGeminiBrowser<T>(
   responseText: string,
-  fn: (typedPrompt: { value: string }, calls: string[]) => Promise<T>
+  fn: (typedPrompt: { value: string }, calls: string[], navigations: string[]) => Promise<T>,
+  taskState: "available" | "missing" | "unconfirmed" | "lost" = "available",
+  domReply = false
 ): Promise<T> {
   const playwright = await import("playwright");
+  const patchright = await import("patchright");
   const originalLaunch = playwright.chromium.launch;
+  const originalPatchrightLaunch = patchright.chromium.launch;
   const typedPrompt = { value: "" };
   const calls: string[] = [];
+  const navigations: string[] = [];
 
-  playwright.chromium.launch = (async () => ({
+  const boundedReply = () => {
+    const nonce = typedPrompt.value.match(/"_nonce": "([a-f0-9]+)"/)?.[1];
+    return nonce && responseText.startsWith("<tool>")
+      ? responseText.replace(/}<\/tool>$/, `,"_nonce":"${nonce}"}</tool>`)
+      : responseText;
+  };
+  const launch = async () => ({
     newContext: async () => ({
       addCookies: async () => {},
       newPage: async () => {
         let respHandler: FakeResponseHandler | null = null;
+        let taskSelected = false;
+        let currentUrl = "about:blank";
+        const taskButton = {
+          filter: ({ hasText }: { hasText: RegExp }) => {
+            assert.match("Task", hasText);
+            assert.doesNotMatch("Chat", hasText);
+            return taskButton;
+          },
+          count: async () => (taskState === "missing" ? 0 : 1),
+          click: async () => {
+            taskSelected = taskState !== "unconfirmed";
+          },
+          and: () => ({
+            isVisible: async () => taskSelected,
+            waitFor: async () => {
+              if (!taskSelected) throw new Error("Task selection was not confirmed");
+            },
+          }),
+        };
+        const signIn = {
+          filter: () => signIn,
+          first: () => signIn,
+          count: async () => 0,
+        };
         const page = {
           on: (event: string, cb: FakeResponseHandler) => {
             if (event === "response") respHandler = cb;
           },
-          goto: async () => {},
-          waitForTimeout: async () => {},
-          waitForSelector: async () => ({ click: async () => {} }),
+          goto: async (url: string) => {
+            navigations.push(url);
+            currentUrl = url;
+          },
+          url: () => currentUrl,
+          evaluate: domReply
+            ? async (_fn: unknown, args?: { hasTools: boolean }) => {
+                if (!args) return 0;
+                assert.equal(args.hasTools, true);
+                return { text: boundedReply(), generating: false, complete: true };
+              }
+            : undefined,
+          waitForTimeout: async (ms: number) => {
+            if (domReply && ms === 200) await new Promise<void>((resolve) => setImmediate(resolve));
+            if (domReply && ms > 300) await new Promise<void>(() => {});
+          },
+          locator: (selector: string) =>
+            selector.includes("accounts.google.com") ? signIn : taskButton,
+          waitForSelector: async (selector: string) => {
+            if (taskState === "lost" && selector.includes("bard-mode-menu-button")) {
+              taskSelected = false;
+            }
+            return { click: async () => {}, textContent: async () => "Pro" };
+          },
           keyboard: {
             type: async (text: string) => {
               calls.push("type");
@@ -222,52 +280,154 @@ async function withMockedGeminiBrowser<T>(
             },
             press: async () => {
               calls.push("press");
-              if (respHandler) {
+              if (currentUrl === "https://gemini.google.com/app") {
+                currentUrl += "/ce5a123456789abc";
+              }
+              if (respHandler && !domReply) {
                 await respHandler({
                   url: () => "https://gemini.google.com/_/BardChatUi/data/.../StreamGenerate?x",
-                  text: async () => makeStreamGenerateRaw(responseText),
+                  text: async () => makeStreamGenerateRaw(boundedReply()),
+                  request: () => ({ method: () => "POST" }),
+                  status: () => 200,
                 });
               }
             },
           },
         };
-        return withGeminiMenu(page);
+        const menuPage = withGeminiMenu(page);
+        // The menu stub answers the menu-button wait itself, so "lost" (model selection
+        // drops Task Mode) is simulated on top of it.
+        const menuWait = menuPage.waitForSelector;
+        menuPage.waitForSelector = async (selector: string, ...rest: unknown[]) => {
+          if (taskState === "lost" && selector.includes("bard-mode-menu-button")) {
+            taskSelected = false;
+          }
+          return menuWait(selector, ...rest);
+        };
+        return menuPage;
       },
     }),
     close: async () => {},
-  })) as unknown as typeof playwright.chromium.launch;
+  });
+  playwright.chromium.launch = launch as unknown as typeof playwright.chromium.launch;
+  patchright.chromium.launch = launch as unknown as typeof patchright.chromium.launch;
 
   try {
-    return await fn(typedPrompt, calls);
+    return await fn(typedPrompt, calls, navigations);
   } finally {
     playwright.chromium.launch = originalLaunch;
+    patchright.chromium.launch = originalPatchrightLaunch;
   }
 }
 
-test("#7286: executor integration — tools[] present reaches tool_calls end to end", async () => {
+async function assertToolCallIntegration(taskMode: boolean, domReply = false) {
   const responseText = '<tool>{"name":"get_weather","arguments":{"city":"Berlin"}}</tool>';
 
-  await withMockedGeminiBrowser(responseText, async () => {
-    const executor = new GeminiWebExecutor();
-    const result = await executor.execute({
-      model: "gemini-3.1-pro",
-      body: {
-        messages: [{ role: "user", content: "what's the weather in Berlin?" }],
+  await withMockedGeminiBrowser(
+    responseText,
+    async (typedPrompt) => {
+      const executor = new GeminiWebExecutor({ taskMode });
+      const result = await executor.execute({
+        model: "gemini-3.1-pro",
+        body: {
+          messages: [{ role: "user", content: "what's the weather in Berlin?" }],
+          stream: false,
+          tools: [GET_WEATHER_TOOL],
+        },
         stream: false,
-        tools: [GET_WEATHER_TOOL],
-      },
-      stream: false,
-      credentials: { apiKey: "test-cookie" },
-      signal: AbortSignal.timeout(10000),
-      log: null,
-    });
+        credentials: { apiKey: "test-cookie" },
+        signal: AbortSignal.timeout(10000),
+        log: null,
+      });
 
-    assert.equal(result.response.status, 200);
-    const json = (await result.response.json()) as ChatCompletionLike;
-    const choice = json.choices[0];
-    assert.equal(choice.finish_reason, "tool_calls");
-    assert.equal(choice.message.tool_calls?.[0].function.name, "get_weather");
+      assert.equal(result.response.status, 200);
+      assert.match(typedPrompt.value, /inside a fenced text code block/);
+      const json = (await result.response.json()) as ChatCompletionLike;
+      const choice = json.choices[0];
+      assert.equal(choice.finish_reason, "tool_calls");
+      assert.equal(choice.message.tool_calls?.[0].function.name, "get_weather");
+    },
+    "available",
+    domReply
+  );
+}
+
+test("#7286: executor integration — tools[] present reaches tool_calls end to end", () =>
+  assertToolCallIntegration(false));
+test("Gemini Task Mode returns emulated tool calls through the same executor", () =>
+  assertToolCallIntegration(true));
+
+test("Gemini and Task Mode parse tool envelopes from the DOM fallback", async () => {
+  await assertToolCallIntegration(false, true);
+  await assertToolCallIntegration(true, true);
+});
+
+test("Gemini Task reopens a conversation for its exact tool-result continuation", async () => {
+  const responseText = '<tool>{"name":"get_weather","arguments":{"city":"Berlin"}}</tool>';
+  await withMockedGeminiBrowser(responseText, async (prompt, _calls, navigations) => {
+    const executor = new GeminiWebExecutor({ taskMode: true });
+    const messages = [{ role: "user", content: "Get the latest forecast for Berlin" }];
+    const request = {
+      model: "gemini-3.1-pro",
+      conversationId: "gemini-tool-continuation",
+      credentials: { connectionId: "gemini-test-connection", apiKey: "test-cookie" },
+      stream: false,
+      body: { messages, tools: [GET_WEATHER_TOOL] },
+    };
+    const first = await executor.execute(request);
+    assert.equal(first.response.status, 200);
+    const firstBody = await first.response.json();
+    const assistant = firstBody.choices[0].message;
+    const call = assistant.tool_calls[0];
+
+    const continuation = {
+      ...request,
+      body: {
+        ...request.body,
+        messages: [
+          ...messages,
+          assistant,
+          { role: "tool", content: "Clear skies", tool_call_id: call.id },
+        ],
+      },
+    };
+    const second = await executor.execute(continuation);
+    assert.equal(second.response.status, 200);
+    assert.deepEqual(navigations, [
+      "https://gemini.google.com/app",
+      "https://gemini.google.com/app/ce5a123456789abc",
+    ]);
+    assert.match(prompt.value, /Clear skies/);
+    assert.doesNotMatch(prompt.value, /Get the latest forecast for Berlin/);
+
+    // The same head cannot be appended to twice by competing successors.
+    const fork = await executor.execute(continuation);
+    assert.equal(fork.response.status, 200);
+    assert.equal(navigations.at(-1), "https://gemini.google.com/app");
+    assert.match(prompt.value, /Get the latest forecast for Berlin/);
   });
+});
+
+test("Task Mode rejects missing, unconfirmed, or lost selection before typing", async () => {
+  for (const state of ["missing", "unconfirmed", "lost"] as const) {
+    await withMockedGeminiBrowser(
+      "should not be reached",
+      async (_prompt, calls) => {
+        const { response } = await new GeminiWebExecutor({ taskMode: true }).execute({
+          model: "gemini-3.1-pro",
+          body: { messages: [{ role: "user", content: "hello" }] },
+          stream: false,
+          credentials: { apiKey: "test-cookie" },
+          signal: AbortSignal.timeout(10000),
+          log: null,
+        });
+        assert.equal(response.status, 400, state);
+        assert.equal((await response.json()).error.code, "unsupported_control_for_provider");
+        assert.deepEqual(calls, [], state);
+      },
+      state
+    );
+  }
 });
 
 test("#7286: no-tool passthrough regression — unchanged prompt derivation + response shape when tools absent", async () => {

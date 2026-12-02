@@ -27,6 +27,8 @@ export const USAGE_FETCHER_PROVIDERS = [
   "claude",
   "anthropic",
   "codex",
+  "chatgpt-web-codex",
+  "gemini-web-task",
   "cursor",
   "kiro",
   "amazon-q",

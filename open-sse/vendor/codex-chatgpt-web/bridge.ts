@@ -5,6 +5,12 @@ import type {
   CodexProviderContinuationState,
   CodexUsage,
 } from "./types";
+import {
+  CHATGPT_BROWSER_LAUNCH_FAILED,
+  CHATGPT_BROWSER_LAUNCH_STATUS,
+  ChatGptBrowserLaunchError,
+} from "./adapters/chatgpt-web/adapter-error";
+import { sanitizeErrorMessage } from "../../utils/errorSanitization";
 import { projectCodexPublicError } from "../../utils/codexPublicError";
 import { adapterFailureFromMessage, classifyError, type CodexErrorPayload } from "./lib/errors";
 import { encodeCompactionSummary } from "./responses/compaction";
@@ -57,6 +63,16 @@ function adapterFailureFromEvent(event: Extract<AdapterEvent, { type: "error" }>
   httpStatus: number;
   error: CodexErrorPayload;
 } {
+  if (event.browserLaunchError instanceof ChatGptBrowserLaunchError) {
+    return {
+      httpStatus: CHATGPT_BROWSER_LAUNCH_STATUS,
+      error: {
+        message: sanitizeErrorMessage(event.browserLaunchError.message),
+        type: "server_error",
+        code: CHATGPT_BROWSER_LAUNCH_FAILED,
+      },
+    };
+  }
   if (event.status === undefined && event.errorType === undefined && event.code === undefined) {
     const fallback = adapterFailureFromMessage(event.message);
     return {

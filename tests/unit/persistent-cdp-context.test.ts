@@ -4,8 +4,6 @@ import type { Browser, BrowserContext } from "playwright-core";
 import {
   assertMatchingChatGptSession,
   openChatGptContext,
-  openChatGptPage,
-  releasePersistentChatGptPage,
 } from "../../open-sse/vendor/codex-chatgpt-web/persistent-cdp-context.ts";
 
 const cookie = (value: string, suffix = "", domain = ".chatgpt.com") => ({
@@ -52,33 +50,6 @@ test("ordinary connections retain isolated contexts", async () => {
   const browser = { newContext: async () => context } as unknown as Browser;
   assert.equal(await openChatGptContext(browser, { cookies: [], origins: [] }, false), context);
 });
-test("persistent turns reuse one tab and reject overlapping leases", async () => {
-  const page = { url: () => "https://chatgpt.com/?temporary-chat=true" } as never;
-  const context = {
-    pages: () => [page],
-    newPage: () => {
-      throw new Error("must not open another tab");
-    },
-  } as unknown as BrowserContext;
-  assert.equal(await openChatGptPage(context, true), page);
-  await assert.rejects(openChatGptPage(context, true), /busy/);
-  releasePersistentChatGptPage(page);
-  assert.equal(await openChatGptPage(context, true), page);
-  releasePersistentChatGptPage(page);
-});
-
-test("maintenance does not retain a turn lease; extra tabs fail closed", async () => {
-  const page = { url: () => "https://chatgpt.com/" } as never;
-  const context = { pages: () => [page] } as unknown as BrowserContext;
-  assert.equal(await openChatGptPage(context, true, false), page);
-  assert.equal(await openChatGptPage(context, true), page);
-  releasePersistentChatGptPage(page);
-  await assert.rejects(
-    openChatGptPage({ pages: () => [page, page] } as unknown as BrowserContext, true),
-    /exactly one/
-  );
-});
-
 test("a refreshed session is accepted only for the bound authenticated user and account", async () => {
   const cookies = [
     { ...cookie("rotated"), name: "_account", value: "workspace" },
@@ -116,13 +87,4 @@ test("a refreshed session is accepted only for the bound authenticated user and 
   currentUser = "user-a";
   cookies[0].value = "other-workspace";
   await assert.rejects(openChatGptContext(browser, state as never, true), /does not match/);
-});
-
-test("unrelated operator tabs are preserved while leasing the only ChatGPT page", async () => {
-  const foreign = { url: () => "https://example.com/" } as never;
-  const owned = { url: () => "https://chatgpt.com/" } as never;
-  const context = { pages: () => [foreign, owned] } as unknown as BrowserContext;
-  assert.equal(await openChatGptPage(context, true), owned);
-  releasePersistentChatGptPage(owned);
-  assert.deepEqual(context.pages(), [foreign, owned]);
 });

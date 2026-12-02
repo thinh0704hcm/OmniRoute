@@ -649,6 +649,11 @@
       "disposition": "separately-invoked"
     },
     {
+      "name": "test:integration:codex-web",
+      "command": "node scripts/dev/with-env.mjs REQUIRE_CODEX_WEB_FIXTURE_BROWSER=1 DISABLE_SQLITE_AUTO_BACKUP=true node --import tsx/esm --import ./open-sse/utils/setupPolyfill.ts --import ./tests/_setup/isolateDataDir.ts --test --test-force-exit tests/integration/chatgpt-web-codex-gateway.test.ts",
+      "disposition": "separately-invoked"
+    },
+    {
       "name": "test:launch:smoke",
       "command": "node tests/launch-smoke/run.mjs",
       "disposition": "separately-invoked"

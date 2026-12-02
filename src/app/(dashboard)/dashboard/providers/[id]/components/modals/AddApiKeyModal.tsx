@@ -1,6 +1,11 @@
 "use client";
 
 import Card from "@/shared/components/Card";
+import {
+  classifyWebAccountCredential,
+  isWebAccountCredential,
+  isWebAccountProvider,
+} from "@omniroute/open-sse/utils/webAccountCredentials.ts";
 import Icon from "@/shared/components/Icon";
 import { useState, useEffect, useRef } from "react";
 import { useTranslations } from "next-intl";
@@ -18,7 +23,6 @@ import {
   TALL_MODAL_PROPS,
   Notice,
 } from "@/shared/components";
-import { CHATGPT_WEB_CODEX_CONNECTOR_NAME } from "@/shared/constants/chatgptWebCodex";
 import {
   providerAllowsOptionalApiKey,
   supportsBulkApiKey,
@@ -63,6 +67,19 @@ import AgentrouterConsoleFields from "./AgentrouterConsoleFields";
 import QuotaScrapingFields from "./QuotaScrapingFields";
 import GlmTeamQuotaFields from "./GlmTeamQuotaFields";
 import * as ProviderRegion from "./AlibabaProviderRegionField";
+import {
+  WebAccountModeButton,
+  WebAccountPhoneApproval,
+  WebAccountSignInFields,
+} from "./WebAccountSignInFields";
+import { useWebAccountAction } from "./webAccountAction";
+import {
+  emptyWebAccount,
+  encodeCodexCookieField,
+  encodeWebAccountForm,
+  parseWebAccountBulk,
+  webAccountFormComplete,
+} from "./webAccountForm";
 export interface AddApiKeyModalProps {
   isOpen: boolean;
   provider?: string;
@@ -87,6 +104,7 @@ export interface AddApiKeyModalProps {
     defaultModel?: string;
     providerSpecificData?: Record<string, unknown>;
   }) => Promise<void | unknown>;
+  onBulkSaved?: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -104,6 +122,7 @@ export default function AddApiKeyModal({
   commandCodeAuthState,
   onStartCommandCodeAuth,
   onSave,
+  onBulkSaved,
   onClose,
 }: AddApiKeyModalProps) {
   const t = useTranslations("providers");
@@ -153,6 +172,15 @@ export default function AddApiKeyModal({
     unknown
   > | null>(null);
   const [saving, setSaving] = useState(false);
+  const webAccountProvider = isWebAccountProvider(provider) ? provider : null;
+  const [useSessionCookie, setUseSessionCookie] = useState(false);
+  const [webAccount, setWebAccount] = useState(emptyWebAccount);
+  const webAccountAction = useWebAccountAction(isOpen, webAccountProvider === "gemini-web-task");
+  const accountMode = !!webAccountProvider && !useSessionCookie;
+  const credentialReady =
+    webAccountProvider && accountMode
+      ? webAccountFormComplete(webAccountProvider, webAccount)
+      : Boolean(formData.apiKey);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [copiedCommandCodeField, setCopiedCommandCodeField] = useState<string | null>(null);
@@ -166,6 +194,9 @@ export default function AddApiKeyModal({
     errors: Array<{ index: number; name: string; message: string }>;
   } | null>(null);
   const [bulkWarnings, setBulkWarnings] = useState<string[]>([]);
+  const [bulkAccountLines, setBulkAccountLines] = useState<
+    { line: number; status: "invalid" | "waiting" | "added" | "failed" }[]
+  >([]);
   const resetOpenRouterPreset = openRouterPreset.setValue;
   const wasOpenRef = useRef(false);
   const [previousProvider, setPreviousProvider] = useState(provider);
@@ -201,6 +232,9 @@ export default function AddApiKeyModal({
     setBulkValidateKeys(false);
     setBulkResult(null);
     setBulkWarnings([]);
+    setBulkAccountLines([]);
+    setUseSessionCookie(false);
+    setWebAccount(emptyWebAccount);
     resetOpenRouterPreset("");
   }, [
     defaultBaseUrl,
@@ -265,21 +299,27 @@ export default function AddApiKeyModal({
                 ? t("apiKeyOptionalHint")
                 : undefined;
   const credentialValidationFailedMessage = isWebSessionCredential
-    ? providerText(
-        t,
-        "webSessionCredentialValidationFailed",
-        "Session credential validation failed. Sign in again, copy a fresh credential, and try again."
-      )
+    ? accountMode
+      ? providerText(t, "webAccountSignInFailed", "Account sign-in failed.")
+      : providerText(
+          t,
+          "webSessionCredentialValidationFailed",
+          "Session credential validation failed. Sign in again, copy a fresh credential, and try again."
+        )
     : t("apiKeyValidationFailed");
   const validationBadge = validationResult ? validationBadgeProps(validationResult) : null;
   // Normalize raw credential field(s) into the single value stored as `apiKey`
   // (#5088 command-code extract; #5446 Modal id:secret join; else verbatim).
   const resolveCredentialInput = () =>
-    isCommandCode
-      ? extractCommandCodeCredentialInput(formData.apiKey)
-      : isModal
-        ? combineModalCredential(formData.apiKey, formData.tokenSecret)
-        : formData.apiKey;
+    webAccountProvider
+      ? accountMode
+        ? encodeWebAccountForm(webAccountProvider, webAccount)
+        : classifyWebAccountCredential(webAccountProvider, formData.apiKey).value
+      : isCommandCode
+        ? extractCommandCodeCredentialInput(formData.apiKey)
+        : isModal
+          ? combineModalCredential(formData.apiKey, formData.tokenSecret)
+          : formData.apiKey;
 
   const validateRequestBody = (apiKey: string) =>
     JSON.stringify(
@@ -297,12 +337,13 @@ export default function AddApiKeyModal({
     setValidating(true);
     setSaveError(null);
     try {
-      const res = await fetch("/api/providers/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: validateRequestBody(resolveCredentialInput()),
-      });
-      const data = await res.json();
+      const credentialInput = resolveCredentialInput();
+      const data = await webAccountAction.request(
+        "/api/providers/validate",
+        validateRequestBody(credentialInput),
+        Boolean(webAccountProvider && isWebAccountCredential(credentialInput)),
+        (response) => response.json()
+      );
       const ok = !!data.valid;
       const unsupported = !!data.unsupported;
       setValidationResult(ok ? "success" : unsupported ? "unsupported" : "failed");
@@ -314,8 +355,11 @@ export default function AddApiKeyModal({
       if (!ok && !unsupported && reason) {
         setSaveError(reason);
       }
-    } catch {
+    } catch (error) {
       setValidationResult("failed");
+      if (webAccountProvider && error instanceof Error && error.name !== "AbortError") {
+        setSaveError(credentialValidationFailedMessage);
+      }
     } finally {
       setValidating(false);
     }
@@ -332,10 +376,9 @@ export default function AddApiKeyModal({
   };
 
   const handleSubmit = async () => {
-    const credentialInput = resolveCredentialInput();
     if (
       !provider ||
-      (!isCompatible && !apiKeyOptional && !credentialInput) ||
+      (!isCompatible && !apiKeyOptional && !credentialReady) ||
       (isAwsPolly && !formData.awsAccessKeyId.trim())
     )
       return;
@@ -343,6 +386,13 @@ export default function AddApiKeyModal({
     setSaving(true);
     setSaveError(null);
     try {
+      let credentialInput: string;
+      try {
+        credentialInput = resolveCredentialInput();
+      } catch (error) {
+        setSaveError(error instanceof Error ? error.message : credentialValidationFailedMessage);
+        return;
+      }
       if (isGooglePse && !formData.cx.trim()) {
         setSaveError(t("searchEngineIdRequired"));
         return;
@@ -366,12 +416,12 @@ export default function AddApiKeyModal({
         try {
           setValidating(true);
           setValidationResult(null);
-          const res = await fetch("/api/providers/validate", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: validateRequestBody(credentialInput),
-          });
-          const data = await res.json();
+          const data = await webAccountAction.request(
+            "/api/providers/validate",
+            validateRequestBody(credentialInput),
+            Boolean(webAccountProvider && isWebAccountCredential(credentialInput)),
+            (response) => response.json()
+          );
           isValid = !!data.valid;
           isUnsupported = !!data.unsupported;
           const submitReason = validationErrorMessage(data.error);
@@ -422,13 +472,10 @@ export default function AddApiKeyModal({
       };
       assignM365RefreshToken(provider, formData, mergedProviderSpecificData);
 
-      const encodedCredential = isChatGptWebCodex
-        ? JSON.stringify({
-            version: 1,
-            cookie: credentialInput.trim().replace(/^cookie\s*:\s*/i, ""),
-            runtimeKey: formData.runtimeKey.trim(),
-          })
-        : credentialInput.trim();
+      const encodedCredential =
+        isChatGptWebCodex && !isWebAccountCredential(credentialInput.trim())
+          ? encodeCodexCookieField(credentialInput.trim())
+          : credentialInput.trim();
       const payload = {
         name: formData.name,
         apiKey: encodedCredential || undefined,
@@ -450,8 +497,63 @@ export default function AddApiKeyModal({
     }
   };
 
+  const handleBulkWebAccounts = async () => {
+    if (!webAccountProvider) return;
+    const { entries, invalid } = parseWebAccountBulk(webAccountProvider, bulkText);
+    setBulkAccountLines(invalid.map((line) => ({ line, status: "invalid" })));
+    if (!entries.length || invalid.length) return;
+
+    setSaving(true);
+    let added = 0;
+    try {
+      for (const { line, name, apiKey } of entries) {
+        setBulkAccountLines((lines) => [...lines, { line, status: "waiting" }]);
+        let success = false;
+        let stop = true;
+        try {
+          ({ success, stop } = await webAccountAction.request(
+            "/api/providers/bulk",
+            JSON.stringify({
+              provider: webAccountProvider,
+              entries: [{ name, apiKey }],
+              priority: formData.priority || 1,
+            }),
+            true,
+            async (response) => {
+              const data = await response.json();
+              return {
+                success: response.ok && data.success === 1,
+                stop:
+                  !response.ok ||
+                  !Array.isArray(data.errors) ||
+                  data.errors.some((error: { stop?: boolean }) => error.stop !== false),
+              };
+            }
+          ));
+        } catch {
+          // A transport failure may have already submitted the sign-in. Never retry it.
+        }
+        setBulkAccountLines((lines) =>
+          lines.map((entry) =>
+            entry.line === line ? { line, status: success ? "added" : "failed" } : entry
+          )
+        );
+        if (success) added += 1;
+        else if (stop) break;
+      }
+      if (added) await onBulkSaved?.();
+      if (added === entries.length) {
+        setBulkText("");
+        onClose();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleBulkSubmit = async () => {
     if (!provider) return;
+    if (webAccountProvider) return handleBulkWebAccounts();
     const parsed = parseBulkApiKeys(bulkText, { withAccountId: isCloudflare, provider });
     setBulkWarnings(parsed.warnings);
     if (parsed.entries.length === 0) return;
@@ -523,6 +625,12 @@ export default function AddApiKeyModal({
 
   if (!provider) return null;
   if (regionStep) return regionStep;
+  const title =
+    accountMode || (webAccountProvider && mode === "bulk")
+      ? providerText(t, "webAccountAddTitle", "Add {provider} account sign-in", {
+          provider: providerDisplayName,
+        })
+      : getAddCredentialModalTitle(t, providerDisplayName, webSessionCredential);
 
   const freeModelsToggle = showFreeModelsToggle ? (
     <Toggle
@@ -535,14 +643,11 @@ export default function AddApiKeyModal({
   ) : null;
 
   return (
-    <Modal
-      isOpen={isOpen}
-      title={getAddCredentialModalTitle(t, providerDisplayName, webSessionCredential)}
-      onClose={onClose}
-      size="lg"
-      {...TALL_MODAL_PROPS}
-    >
+    <Modal isOpen={isOpen} title={title} onClose={onClose} size="lg" {...TALL_MODAL_PROPS}>
       <div className="flex flex-col gap-4">
+        {webAccountAction.phoneApproval && (
+          <WebAccountPhoneApproval progress={webAccountAction.phoneApproval} t={t} />
+        )}
         {webProviderHostLink && (
           <a
             href={webProviderHostLink.url}
@@ -559,10 +664,11 @@ export default function AddApiKeyModal({
         {bulkSupported && (
           <SegmentedControl
             semantics="radio"
-            aria-label={getAddCredentialModalTitle(t, providerDisplayName, webSessionCredential)}
+            aria-label={title}
             size="sm"
             value={mode}
             onChange={(next) => {
+              if (saving || validating) return;
               if (next === "single") {
                 setMode("single");
                 setBulkResult(null);
@@ -582,7 +688,21 @@ export default function AddApiKeyModal({
         {bulkSupported && mode === "bulk" && (
           <div className="flex flex-col gap-3">
             <p className="text-xs text-text-muted">
-              {isCloudflare ? t("bulkAddFormatHintCloudflare") : t("bulkAddFormatHint")}
+              {webAccountProvider
+                ? isChatGptWebCodex
+                  ? providerText(
+                      t,
+                      "webAccountBulkCodex",
+                      "One per line: name|email|password|2FA secret or name|login:{json}. Use JSON if a password contains |."
+                    )
+                  : providerText(
+                      t,
+                      "webAccountBulkGemini",
+                      "One per line: name|email|password, optionally followed by |2FA secret. Use name|login:{json} if a password contains | or the last field is ambiguous."
+                    )
+                : isCloudflare
+                  ? t("bulkAddFormatHintCloudflare")
+                  : t("bulkAddFormatHint")}
             </p>
             {openRouterPreset.input}
             {freeModelsToggle}
@@ -590,11 +710,21 @@ export default function AddApiKeyModal({
               mono
               className="min-h-[140px] resize-y text-sm"
               placeholder={
-                isCloudflare
-                  ? "name1|account-id-1|cf-token-1\nname2|account-id-2|cf-token-2"
-                  : "name1|sk-key1\nname2|sk-key2\nsk-key-only-auto-named"
+                webAccountProvider
+                  ? undefined
+                  : isCloudflare
+                    ? "name1|account-id-1|cf-token-1\nname2|account-id-2|cf-token-2"
+                    : "name1|sk-key1\nname2|sk-key2\nsk-key-only-auto-named"
               }
               value={bulkText}
+              disabled={saving}
+              autoComplete={webAccountProvider ? "off" : undefined}
+              spellCheck={webAccountProvider ? false : undefined}
+              aria-label={
+                webAccountProvider
+                  ? providerText(t, "webAccountBulkLines", "Account sign-in lines")
+                  : undefined
+              }
               onChange={(e) => setBulkText(e.target.value)}
             />
             <div className="flex items-end gap-4 flex-wrap">
@@ -607,12 +737,31 @@ export default function AddApiKeyModal({
                 className="w-auto min-w-0"
                 inputClassName="w-20"
               />
-              <Checkbox
-                label={t("bulkValidateKeys")}
-                checked={bulkValidateKeys}
-                onChange={(e) => setBulkValidateKeys(e.target.checked)}
-              />
+              {!webAccountProvider && (
+                <Checkbox
+                  label={t("bulkValidateKeys")}
+                  checked={bulkValidateKeys}
+                  onChange={(e) => setBulkValidateKeys(e.target.checked)}
+                />
+              )}
             </div>
+            {bulkAccountLines.length > 0 && (
+              <ul aria-live="polite" className="space-y-1 text-sm text-text-muted">
+                {bulkAccountLines.map(({ line, status }) => (
+                  <li key={line}>
+                    {providerText(t, "webAccountBulkLineStatus", "Line {line}: {status}", {
+                      line,
+                      status: {
+                        invalid: providerText(t, "webAccountBulkInvalid", "invalid account format"),
+                        waiting: providerText(t, "webAccountBulkWaiting", "signing in"),
+                        added: providerText(t, "webAccountBulkAdded", "added"),
+                        failed: providerText(t, "webAccountBulkFailed", "failed"),
+                      }[status],
+                    })}
+                  </li>
+                ))}
+              </ul>
+            )}
             {bulkWarnings.length > 0 && (
               <div className="rounded border border-warning/25 bg-warning/10 p-2 text-xs text-warning space-y-1">
                 {bulkWarnings.map((w, i) => (
@@ -763,7 +912,31 @@ export default function AddApiKeyModal({
               onChange={(e) => setFormData({ ...formData, name: e.target.value })}
               placeholder={isQoder ? t("personalAccessTokenLabel") : t("productionKey")}
             />
-            {webSessionCredential && (
+            {webAccountProvider && (
+              <WebAccountModeButton
+                accountMode={accountMode}
+                disabled={saving || validating}
+                t={t}
+                onClick={() => {
+                  setUseSessionCookie(!useSessionCookie);
+                  setSaveError(null);
+                  setValidationResult(null);
+                  setValidationCapabilities(null);
+                  setWebAccount(emptyWebAccount);
+                  setFormData({ ...formData, apiKey: "" });
+                }}
+              />
+            )}
+            {accountMode && (
+              <WebAccountSignInFields
+                fields={webAccount}
+                onChange={setWebAccount}
+                requiresTotp={isChatGptWebCodex}
+                disabled={saving || validating}
+                t={t}
+              />
+            )}
+            {webSessionCredential && !accountMode && (
               <WebSessionCredentialGuide
                 requirement={webSessionCredential}
                 providerName={providerDisplayName}
@@ -771,13 +944,14 @@ export default function AddApiKeyModal({
                 t={t}
               />
             )}
-            {provider && (
+            {provider && !accountMode && (
               <HarImportButton
                 provider={provider}
                 onImport={(apiKey) => setFormData({ ...formData, apiKey })}
               />
             )}
-            {!isNoAuthWebSessionCredential &&
+            {!accountMode &&
+              !isNoAuthWebSessionCredential &&
               (() => {
                 const isCheckDisabled =
                   (!isCompatible && !apiKeyOptional && !formData.apiKey) ||
@@ -820,51 +994,21 @@ export default function AddApiKeyModal({
                   </div>
                 );
               })()}
-            {isChatGptWebCodex && (
+            {isChatGptWebCodex && !accountMode && (
               <Card.Section className="space-y-3">
-                <div>
-                  <p className="text-sm font-medium text-text-main">{t("codexTunnelTitle")}</p>
-                  <p className="mt-1 text-xs text-text-muted">{t("codexTunnelDescription")}</p>
-                </div>
-                <Input
-                  label={t("tunnelIdLabel")}
-                  value={formData.tunnelId}
-                  onChange={(e) => setFormData({ ...formData, tunnelId: e.target.value })}
-                  placeholder="tunnel_0123456789abcdef0123456789abcdef"
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                <Input
-                  label={t("tunnelRuntimeKeyLabel")}
-                  type="password"
-                  value={formData.runtimeKey}
-                  onChange={(e) => setFormData({ ...formData, runtimeKey: e.target.value })}
-                  placeholder={t("tunnelRuntimeKeyPlaceholder")}
-                  hint={t("tunnelRuntimeKeyHint")}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                <Input
-                  label={t("chatgptConnectorLabel")}
-                  value={formData.connectorName}
-                  onChange={(e) => setFormData({ ...formData, connectorName: e.target.value })}
-                  placeholder={CHATGPT_WEB_CODEX_CONNECTOR_NAME}
-                />
                 {validationCapabilities && (
                   <div className="grid grid-cols-2 gap-2 text-xs text-text-muted">
                     <div>Browser: bereit</div>
                     <div>Storage-State: geprüft</div>
                     <div>ChatGPT-Anmeldung: bestätigt</div>
-                    <div>Temporary Chat: bereit</div>
+                    <div>Chat: bereit</div>
                     <div>
                       Pro:{" "}
                       {validationCapabilities.proAvailable === true ? "verfügbar" : "nicht erkannt"}
                     </div>
                     <div>
-                      Toolmodus:{" "}
-                      {formData.tunnelId.trim() && formData.runtimeKey.trim()
-                        ? "konfiguriert"
-                        : "global oder read-only"}
+                      Sol:{" "}
+                      {validationCapabilities.solAvailable === true ? "verfügbar" : "nicht erkannt"}
                     </div>
                   </div>
                 )}
@@ -1168,7 +1312,7 @@ export default function AddApiKeyModal({
                 fullWidth
                 disabled={
                   !formData.name ||
-                  (!isCompatible && !apiKeyOptional && !formData.apiKey) ||
+                  (!isCompatible && !apiKeyOptional && !credentialReady) ||
                   (isGooglePse && !formData.cx.trim()) ||
                   saving ||
                   (usesBaseUrl && !formData.baseUrl.trim() && !defaultBaseUrl)

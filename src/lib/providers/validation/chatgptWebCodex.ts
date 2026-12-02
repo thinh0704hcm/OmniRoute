@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
+import { chatGptWebCodexRuntimeHeaded } from "@/shared/constants/chatgptWebCodex";
 
 import { CHATGPT_WEB_CODEX_CONNECTOR_NAME } from "@/shared/constants/chatgptWebCodex";
 import { inspectBrowserLoginCapabilities } from "@omniroute/open-sse/vendor/codex-chatgpt-web/browser-login.ts";
@@ -9,6 +10,11 @@ import {
   ensureConnectionStorageState,
   ensureConnectionStorageStateFromCredential,
 } from "@omniroute/open-sse/executors/chatgpt-web-codex/storageState.ts";
+import {
+  CHATGPT_BROWSER_LAUNCH_STATUS,
+  ChatGptBrowserLaunchError,
+  ChatGptWebAdapterError,
+} from "@omniroute/open-sse/vendor/codex-chatgpt-web/adapters/chatgpt-web/adapter-error.ts";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error.ts";
 
 // detectChromeExecutable (executors/chatgpt-web-codex.ts) is imported
@@ -25,9 +31,11 @@ export async function validateChatGptWebCodexProvider({
   apiKey,
   providerSpecificData = {},
   allowLocalSpawn = true,
+  credentials,
 }: {
   apiKey?: string;
   providerSpecificData?: Record<string, unknown>;
+  credentials?: { connectionId?: string };
   /**
    * Whether this caller may make the host launch a browser. Remote-reachable routes pass
    * `false` for non-loopback callers (Hard Rules #15/#17); internal callers keep the default.
@@ -41,31 +49,6 @@ export async function validateChatGptWebCodexProvider({
         valid: false,
         error:
           "A fresh ChatGPT cookie or a saved browser state is required for browser validation.",
-      };
-    }
-    const runtimeKey =
-      typeof providerSpecificData.runtimeKey === "string"
-        ? providerSpecificData.runtimeKey.trim()
-        : secrets.runtimeKey || process.env.CHATGPT_WEB_CODEX_RUNTIME_KEY?.trim();
-    const tunnelId =
-      typeof providerSpecificData.tunnelId === "string"
-        ? providerSpecificData.tunnelId.trim()
-        : process.env.CHATGPT_WEB_CODEX_TUNNEL_ID?.trim() || "";
-    const connectorName =
-      typeof providerSpecificData.connectorName === "string"
-        ? providerSpecificData.connectorName.trim()
-        : process.env.CHATGPT_WEB_CODEX_CONNECTOR_NAME?.trim() || CHATGPT_WEB_CODEX_CONNECTOR_NAME;
-    if (!connectorName) {
-      return {
-        valid: false,
-        error: "The ChatGPT custom connector is required.",
-      };
-    }
-    const tunnelConfigured = Boolean(runtimeKey || tunnelId);
-    if (tunnelConfigured && (!runtimeKey || !/^tunnel_[a-f0-9]{32}$/.test(tunnelId))) {
-      return {
-        valid: false,
-        error: "Tunnel ID and runtime key must both be configured with valid values.",
       };
     }
     const cdpEndpoint = process.env.CHATGPT_WEB_CODEX_CDP_URL?.trim();
@@ -85,26 +68,20 @@ export async function validateChatGptWebCodexProvider({
         ? providerSpecificData.chromeExecutablePath
         : undefined
     );
-    if (!chromeExecutablePath && !cdpEndpoint) {
-      return {
-        valid: false,
-        error:
-          "Kein unterstütztes Chrome oder Chromium gefunden. Installiere Chromium oder konfiguriere den Browserpfad.",
-      };
-    }
     const validationId = `validation-${randomBytes(12).toString("hex")}`;
     const paths = connectionRuntimePaths(validationId);
-    const freshCookie = Boolean(secrets.cookie);
+    const retainValidation = !credentials?.connectionId;
     if (secrets.cookie) ensureConnectionStorageState(validationId, secrets.cookie);
     else ensureConnectionStorageStateFromCredential(validationId, secrets);
     let capabilities;
     try {
       capabilities = await inspectBrowserLoginCapabilities({
-        appName: connectorName,
+        appName: CHATGPT_WEB_CODEX_CONNECTOR_NAME,
+        regularChat: true,
         ...(chromeExecutablePath ? { chromeExecutablePath } : {}),
         ...(cdpEndpoint ? { cdpEndpoint } : {}),
         storageStatePath: paths.storageStatePath,
-        headed: false,
+        headed: chatGptWebCodexRuntimeHeaded(),
         proAvailable: false,
         autoApproveToolCalls: false,
       });
@@ -112,7 +89,7 @@ export async function validateChatGptWebCodexProvider({
       rmSync(paths.root, { recursive: true, force: true });
       throw error;
     }
-    if (!freshCookie) rmSync(paths.root, { recursive: true, force: true });
+    if (!retainValidation) rmSync(paths.root, { recursive: true, force: true });
     return {
       valid: true,
       error: null,
@@ -121,7 +98,7 @@ export async function validateChatGptWebCodexProvider({
         browser: "ready",
         storageState: "verified",
         login: "authenticated",
-        temporaryChats: "ready",
+        chatComposer: "ready",
         solAvailable: capabilities.solAvailable,
         proAvailable: capabilities.proAvailable,
       },
@@ -129,19 +106,19 @@ export async function validateChatGptWebCodexProvider({
         solAvailable: capabilities.solAvailable,
         proAvailable: capabilities.proAvailable,
         browserVerified: true,
-        connectorName,
+        codexWebModels: capabilities.codexWebModels,
         ...(chromeExecutablePath ? { chromeExecutablePath } : {}),
-        ...(typeof providerSpecificData.tunnelId === "string" &&
-        providerSpecificData.tunnelId.trim()
-          ? { tunnelId: providerSpecificData.tunnelId.trim() }
-          : {}),
-        ...(freshCookie ? { validationId } : {}),
+        ...(retainValidation ? { validationId } : {}),
       },
     };
   } catch (error) {
     return {
       valid: false,
       error: sanitizeErrorMessage(error instanceof Error ? error.message : error),
+      ...(error instanceof ChatGptWebAdapterError ? { statusCode: error.status } : {}),
+      ...(error instanceof ChatGptBrowserLaunchError
+        ? { statusCode: CHATGPT_BROWSER_LAUNCH_STATUS }
+        : {}),
     };
   }
 }

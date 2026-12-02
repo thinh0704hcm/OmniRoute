@@ -1,3 +1,11 @@
+import {
+  classifyWebAccountCredential,
+  isWebAccountProvider,
+  isWebAccountCredential,
+} from "@omniroute/open-sse/utils/webAccountCredentials.ts";
+import type { getWebAccountOperatorAction } from "@/lib/providers/webAccountOperatorAction";
+import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/errorSanitization.ts";
+import { isEncryptionEnabled } from "@/lib/db/encryption";
 import { getEmbeddingProvider } from "@omniroute/open-sse/config/embeddingRegistry.ts";
 import { getRegistryEntry } from "@omniroute/open-sse/config/providerRegistry.ts";
 import {
@@ -202,13 +210,80 @@ export async function validateProviderApiKey({
   // specialty validator judges the token the executor will actually use, not a stale paste.
   // Omitted when validating a credential that is not stored yet.
   credentials = {},
+  webLogin,
 }: any) {
   provider = typeof provider === "string" ? resolveProviderId(provider) : provider;
-  const requiresApiKey = !providerAllowsOptionalApiKey(provider);
+  const requiresApiKey = !isWebAccountProvider(provider) && !providerAllowsOptionalApiKey(provider);
   const isLocal = isLocalProvider(provider);
 
   if (!provider || (requiresApiKey && !apiKey)) {
     return { valid: false, error: "Provider and API key required", unsupported: false };
+  }
+
+  if (
+    isWebAccountProvider(provider) &&
+    !(typeof apiKey === "string" && apiKey.trim()) &&
+    typeof providerSpecificData?.cookie === "string"
+  ) {
+    apiKey = providerSpecificData.cookie.trim();
+  }
+
+  if (isWebAccountProvider(provider) && typeof apiKey === "string" && apiKey.trim()) {
+    try {
+      apiKey = classifyWebAccountCredential(provider, apiKey).value;
+    } catch (error) {
+      return { valid: false, error: sanitizeErrorMessage(error), statusCode: 400 };
+    }
+  }
+
+  if (isWebAccountCredential(apiKey)) {
+    if (!isWebAccountProvider(provider)) {
+      return {
+        valid: false,
+        error: "Browser account login is supported by Codex Web and Gemini Task.",
+      };
+    }
+    if (!isEncryptionEnabled())
+      return { valid: false, error: "Web account login requires STORAGE_ENCRYPTION_KEY." };
+    if (!allowLocalSpawn)
+      return { valid: false, error: "Verify browser account sign-in from the OmniRoute host." };
+    const action = (webLogin as Awaited<ReturnType<typeof getWebAccountOperatorAction>>)?.begin();
+    if (webLogin && !action) {
+      return {
+        valid: false,
+        error: "This sign-in action was already used. Start a new action.",
+        statusCode: 409,
+      };
+    }
+    const { probeWebAccountLogin, WebAccountLoginError } =
+      await import("@omniroute/open-sse/utils/webAccountLogin.ts");
+    try {
+      const connectionId =
+        typeof credentials.connectionId === "string" ? credentials.connectionId : undefined;
+      const capabilities = await probeWebAccountLogin(
+        provider,
+        apiKey,
+        {
+          restoreOnly: !action,
+          allowPhoneApproval: Boolean(action),
+          signal: webLogin?.signal,
+          onPhoneApproval: action?.onPhoneApproval,
+        },
+        connectionId
+      );
+      return {
+        valid: true,
+        error: null,
+        providerSpecificData: { ...capabilities, browserVerified: true },
+      };
+    } catch (error) {
+      if (error instanceof WebAccountLoginError) {
+        return { valid: false, error: error.message, statusCode: 401, webLoginError: true };
+      }
+      return { valid: false, error: "Browser account verification failed.", statusCode: 502 };
+    } finally {
+      action?.finish();
+    }
   }
 
   if (isOpenAICompatibleProvider(provider) && isCustomJsonProviderData(providerSpecificData)) {
@@ -376,6 +451,7 @@ export async function validateProviderApiKey({
     "chatgpt-web-codex": (input: {
       apiKey?: string;
       providerSpecificData?: Record<string, unknown>;
+      credentials?: { connectionId?: string };
     }) =>
       import("./validation/chatgptWebCodex").then((mod) =>
         mod.validateChatGptWebCodexProvider(input)
@@ -388,6 +464,12 @@ export async function validateProviderApiKey({
     "tinycms-web": validateTinyCmsWebProvider,
     "claude-web": validateClaudeWebProvider,
     "gemini-web": validateGeminiWebProvider,
+    "gemini-web-task": (input: {
+      apiKey?: string;
+      providerSpecificData?: Record<string, unknown>;
+      allowLocalSpawn?: boolean;
+    }) =>
+      import("./validation/geminiWebTask").then((mod) => mod.validateGeminiWebTaskProvider(input)),
     "notion-web": validateNotionWebProvider,
     "copilot-m365-web": validateCopilotM365WebProvider,
     "copilot-web": validateCopilotWebProvider,

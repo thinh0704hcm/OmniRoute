@@ -1,3 +1,4 @@
+import { isWebAccountCredential } from "@omniroute/open-sse/utils/webAccountCredentials.ts";
 import { createHash } from "crypto";
 import { getClientApiKeys } from "@/lib/db/apiKeys";
 import { getCombos } from "@/lib/db/combos";
@@ -64,7 +65,7 @@ function pickDefined(record: JsonRecord, keys: string[]) {
 
 function sanitizeProviderConnectionForSync(connection: unknown): JsonRecord {
   const record = asRecord(connection);
-  return pickDefined(record, [
+  const projected = pickDefined(record, [
     "id",
     "provider",
     "authType",
@@ -87,6 +88,11 @@ function sanitizeProviderConnectionForSync(connection: unknown): JsonRecord {
     "providerSpecificData",
     "group",
   ]);
+  if (isWebAccountCredential(projected.apiKey)) {
+    delete projected.apiKey;
+    projected.isActive = false;
+  }
+  return projected;
 }
 
 function sanitizeProviderNodeForSync(node: unknown): JsonRecord {

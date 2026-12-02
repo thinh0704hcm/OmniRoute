@@ -31,13 +31,20 @@ export function withGeminiMenu<T extends FakePage>(
 ): T {
   const waitForSelector = page.waitForSelector?.bind(page);
   const press = page.keyboard?.press?.bind(page.keyboard);
+  const evaluate =
+    typeof page.evaluate === "function"
+      ? (page.evaluate as (...args: unknown[]) => Promise<unknown>).bind(page)
+      : undefined;
   const menuElement: FakeElement = { click: async () => {} };
   return {
     ...page,
     waitForSelector: async (selector: string, ...rest: unknown[]) =>
       selector === MENU_BUTTON ? menuElement : waitForSelector?.(selector, ...rest),
     click: async () => {},
-    evaluate: async (expression: string) => {
+    evaluate: async (expression: string, ...rest: unknown[]) => {
+      // Fork: the fake's own evaluate (e.g. a DOM-reply reader taking a function) wins
+      // for everything but the menu probes.
+      if (typeof expression !== "string") return evaluate ? evaluate(expression, ...rest) : null;
       if (/"sublabel":/.test(expression)) {
         const sublabel = JSON.parse(/"sublabel":("(?:[^"\\]|\\.)*")/.exec(expression)![1]);
         if (options.missing?.includes(sublabel)) return null;

@@ -24,88 +24,104 @@ invalidates their active session leases. It preserves connection history and API
 allowlists; it does not add replacement access to an allowlist. The Codex provider and
 its connections are not matched by this retirement.
 
-## Prerequisites
-
-- a full Cookie header from a signed-in ChatGPT session;
-- Chrome or Chromium plus a graphical session or Xvfb display for npm, systemd, and PM2
-  installs;
-- with the Docker `web` profile, the internal Chromium service from
-  `docker-compose.yml`;
-- OpenAI `tunnel-client` v0.0.13 and a ChatGPT custom connector for local Codex tools.
-
-The tunnel is only needed for tool turns. Every listed route, including `pro`, can use the
-same turn-bound local tool capability when the tunnel and connector are configured.
-
 ## Dashboard setup
 
-1. Open the **ChatGPT Web (Codex)** provider and add a connection.
-2. Paste the full ChatGPT Cookie header, tunnel ID, runtime key, and custom connector
-   name. New tool-capable setups must use a newly created connector named exactly
-   `OmniRoute Codex v2`, with Authentication set to None and Permissions set to Allow all
-   actions.
-3. Run the connection check. OmniRoute opens a browser-backed Temporary Chat and detects
-   whether Sol and Pro are available for the account.
-4. Save the connection. OmniRoute replaces the pasted cookie with the verified
-   Playwright storage state and stores it with the runtime key through the encrypted
-   credential abstraction.
+1. Set `STORAGE_ENCRYPTION_KEY` in the OmniRoute service environment for encrypted
+   account credentials. For automated login, use the connection credential field with
+   `login:{"account":"user@example.com","password":"…","totpSeed":"…"}`. Use the account's
+   OpenAI email/password and Base32 authenticator seed. OmniRoute signs in when it needs
+   a browser session and keeps that session in memory.
+2. To use an existing browser session, paste the full Cookie header or configure the
+   internal Chrome connection described below.
+3. Run **Check** and save the connection. The browser check records the available model
+   controls. Revalidate after changing accounts or plans. A new capability probe is
+   also run when OmniRoute encounters a browser state verified by an older probe.
 
-The raw cookie is not retained after a successful save. When the session expires, open
-the connection, paste a fresh full Cookie header, and rerun the check. The doctor status
-in the edit dialog reports browser, storage state, sign-in, Temporary Chat, tunnel,
-connector, and tool round-trip separately. To automate cookie updates when sessions rotate,
-see the companion tool in [Browser Session Sync Extension](../guides/SESSION-SYNC-EXTENSION.md).
+Gemini Web Task uses the same `login:` credential format with its Google account.
+OmniRoute opens separate tabs in the managed browser for inference and quota checks.
+For existing Gemini Web Task connections with a `sess:` credential, replace it
+with the account login on the existing connection. Set `STORAGE_ENCRYPTION_KEY`
+and verify the connection from the OmniRoute host. Its connection ID stays the
+same when you update the credential.
 
-> Never commit a real cookie, runtime key, storage state, or capability token. Test and
-> documentation values must always be placeholders.
+Codex Web uses the same text tool protocol as Gemini Web Task. OmniRoute passes the
+current catalog to ChatGPT and converts valid replies into Responses tool calls.
+Codex runs the calls under its own sandbox and approval policy, and sends the results
+on the next request. Calls are bound to the tools offered on that request, and tool-mode
+answers are buffered through validation. Plain chat uses its usual text stream.
+Gemini Web Task streams plain text from the active response as it renders. Tool calls
+are emitted after validating the completed reply against the current request.
+
+This path uses the ChatGPT account's browser session and model access. You can run it
+on personal accounts, including Plus. A Platform key, Tunnel ID, and ChatGPT plugin
+are only relevant to older MCP-based deployments.
 
 ## Models and combos
 
-The fixed model routes are:
+OmniRoute opens **Codex** from the signed-in ChatGPT sidebar and checks for the Codex
+composer. **Import from /models** reads enabled model choices for that connection
+and records the efforts the same picker exposes. An entry appears as
+`cgpt-codex/<model-id>` and uses the Responses wire protocol. OmniRoute confirms
+the selected model and any requested effort in the browser before sending input.
+Old model aliases remain usable when they resolve to a single compatible model in
+the live catalog. Account entitlements come from the picker.
 
-- `chatgpt-web-codex/luna` — GPT-5.6 Luna, low effort
-- `chatgpt-web-codex/think` — GPT-5.6 Luna, medium effort
-- `chatgpt-web-codex/instant`
-- `chatgpt-web-codex/medium`
-- `chatgpt-web-codex/high`
-- `chatgpt-web-codex/extra-high`
-- `chatgpt-web-codex/pro`
+Add a model to a combo like any other model. The Codex app sends the combo name as
+`model` to `/v1/responses`.
 
-Add one of them to a combo like any other model. The Codex app sends the combo name as
-`model` to the regular Responses endpoint, `/v1/responses`; there is no separate Codex
-endpoint or mode switch.
+## Plan and quota
 
-Free/Go accounts expose the Luna routes. Sol-capable accounts expose Instant through
-High, and Pro-capable accounts additionally expose Extra High and Pro. Each route has a
-fixed backend model and reasoning effort; a conflicting explicit Responses effort fails
-closed instead of silently changing the selected browser mode.
+The Codex Web usage fetcher opens the account's **Settings → Usage** overview in
+its own signed-in browser context. It reads the displayed plan, remaining
+percentages, relative resets, and credit balance. An absent window stays unknown.
 
-Do not rename or reuse an older `Codex Native` or `OmniRoute Codex` connector. ChatGPT
-caches the public MCP contract by connector identity, while the refreshed bridge uses a
-new direct turn-token contract. The runtime rejects those legacy identities and requires
-a new `OmniRoute Codex v2` connector.
+The 5-hour and weekly limits are shared with the products listed on the Usage
+page. The `codex` OAuth provider has its own JSON API integration. It uses the
+first-party Codex backend API with the OAuth connection's workspace binding.
+Codex Web uses the browser's Usage overview.
 
-## Security model
+Gemini Web Task opens Gemini's **Settings → Usage Limits** panel in a separate
+tab. OmniRoute records displayed plan labels, usage percentages, and reset
+countdowns. A missing percentage or reset time stays unknown. Chat token usage
+and cached-token counts come from explicit data in the generation response when
+the provider includes it.
 
-- The native path requires a Responses request, a recognized Codex client, and matching
-  thread and turn identities.
-- Workspace, sandbox, approval policy, and tool catalog come from the native Codex shell;
-  free-form prompt text is not authority for them.
-- ChatGPT receives only a short-lived capability per turn. The MCP broker accepts only
-  tools Codex offered in that exact turn.
-- Auto-confirming **Allow once** only returns the tool request to Codex. Codex alone
-  decides on approval and execution.
-- Before the first output, a combo may fall back to another compatible target. After
-  output begins, provider, model, connection, and browser turn remain pinned until the
-  turn completes.
-- Cookies, runtime keys, storage state, and capability tokens do not appear in provider
-  responses or request logs.
+## Conversation continuity
+
+Codex Web reopens the previously observed ChatGPT conversation when the Codex thread,
+connection, model mode, and replay history match. Gemini Web Task does the same for
+the tracked OmniRoute conversation and verified Gemini model mode. In each case,
+OmniRoute sends new input and tool results to the existing upstream conversation.
+Edited history, competing branches, an expired local mapping, or an unavailable
+upstream thread cause a fresh conversation with the supplied history.
+
+The browser providers use regular chats for continuations. They can appear in the
+provider account's conversation history and follow its retention settings. OmniRoute
+stores a bounded set of thread URLs and transcript hashes for up to 24 hours per
+completed turn. Send a distinct `X-OmniRoute-Session-Id` per Gemini Task chat and
+reuse that ID on its follow-up requests.
+Reusing the upstream thread preserves context and gives the upstream provider the
+opportunity to reuse its cache. Upstream cached-token counts and quota data require
+explicit provider metadata.
+
+The native Codex route requires a Responses request and matching Codex thread and turn
+identities. API clients must treat the terminal SSE event as authoritative. With
+`codex exec --json`, verify `turn.completed` and check for `turn.failed` or `error`
+events as well as the exit status. Server logs include a sanitized diagnostic with a
+trace ID for failed Codex Web turns.
 
 ## Displayless VPS and Docker
 
-For npm, systemd, and PM2 installs, OmniRoute detects common Chrome and Chromium paths.
-Alternatively, set `CHATGPT_WEB_CODEX_CHROME_PATH`. Runtime turns deliberately use headed
-Chrome because ChatGPT rejects the true-headless browser shape. A displayless host must therefore
-run OmniRoute with a private Xvfb display; setting the Chrome path alone does not provide one.
+Codex Web and Gemini Web Task use Patchright. For npm, systemd, and PM2 installs,
+run `npx patchright install chromium --no-shell` under the OmniRoute service user.
+Codex Web also detects common system Chrome paths or uses
+`CHATGPT_WEB_CODEX_CHROME_PATH` when set. Automated account login and local Codex
+Web turns use a headed browser. Install Xvfb on displayless Linux hosts so OmniRoute
+can start a private display. Docker's `runner-web` and CLI images install both
+Patchright Chromium and Xvfb. The shipped Codex executable is
+`/usr/bin/patchright-chromium`. To use it after upgrading, remove any old
+`CHATGPT_WEB_CODEX_CHROME_PATH` override and saved connection executable path
+that point into a revision-specific Chromium download directory.
 
 The Docker `web` profile starts `chatgpt-web-codex-browser` on the internal Compose
 network. The sidecar runs headed Chrome inside Xvfb, so no physical display is required. Its CDP
@@ -113,9 +129,6 @@ port is not published on the host. The protected browser profile volume is separ
 OmniRoute data volume, and the browser receives enough shared memory. The internal CDP proxy
 listens only on port `9223` inside the Compose network; Chrome remains bound to loopback in the
 sidecar.
-
-A supervisor lease under `DATA_DIR` prevents multiple OmniRoute processes from owning
-the same tunnel and broker state. A conflict is reported by the doctor.
 
 ## Interactive recovery
 
@@ -133,16 +146,33 @@ HTTP/SSE fallback before connecting upstream. The transfer then goes through
 
 ## Verification
 
-Run the provider controls without invoking the retired provider:
+The following command runs the focused provider tests.
 
 ```bash
-node --import tsx/esm --test \\
-  tests/unit/chatgpt-web-codex.test.ts \\
-  tests/unit/chatgpt-web-codex-turn-pin.test.ts \\
+node --import tsx/esm --test \
+  tests/unit/chatgpt-web-codex-picker.test.ts \
+  tests/unit/chatgpt-web-codex-text-transport.test.ts \
+  tests/unit/chatgpt-web-codex.test.ts \
+  tests/unit/chatgpt-web-codex-turn-pin.test.ts \
   tests/unit/chatgpt-web-environment-double-unescape.test.ts
 ```
 
-Retirement regression guards live in:
+For a live comparison, use the same account where possible and record the actual
+model, effort, provider mode, final SSE event, and tool calls per case.
+
+| Case                     | Evidence to capture                                                                                                                                            |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Discovery and account    | Compare enabled models and efforts against the signed-in picker. Compare plan, five-hour and weekly percentages, resets, and credits against Usage.            |
+| Plain and streamed turns | Run one of each and confirm that text and a completed terminal event arrive. Check terminal errors independently of the Codex process's exit code.             |
+| Local tools              | Run function, namespaced, parallel, and applicable freeform calls on a disposable workspace. Capture the call, client approval, tool result, and final answer. |
+| Conversation lifecycle   | Run a long conversation, trigger compaction, reconnect a stream, and verify continuation after restart or reauthentication.                                    |
+| Concurrency and failure  | Run five independent chats on one account. Verify thread isolation, abort/retry behavior, and a rate-limit response without repeating a submitted tool call.   |
+
+Use the completed Codex Web run as the behavioral reference for Gemini Web Task.
+Compare Gemini's own picker and any reported limits. Exact quota figures remain
+unknown when the Gemini web surface omits them.
+
+Retirement regression tests include
 
 - `tests/unit/chatgpt-web-retirement.test.ts`
 - `tests/unit/chatgpt-web-runtime-block.test.ts`

@@ -1,6 +1,11 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 
-import { browserLoginStateExists } from "../../vendor/codex-chatgpt-web/browser-login.ts";
+import {
+  browserLoginStateExists,
+  storedBrowserLoginCapabilities,
+} from "../../vendor/codex-chatgpt-web/browser-login.ts";
+import { isWebAccountCredential } from "../../utils/webAccountCredentials.ts";
+import { loadPatchright } from "../../utils/optionalPatchright.ts";
 import { sanitizeErrorMessage } from "../../utils/error.ts";
 import { detectChromeExecutable } from "../chatgpt-web-codex.ts";
 import { decodeChatGptWebCodexSecrets } from "./credentials.ts";
@@ -9,12 +14,6 @@ import {
   connectionRuntimePaths,
   ensureConnectionStorageStateFromCredential,
 } from "./storageState.ts";
-import {
-  getTunnelRuntimeStatus,
-  tunnelClientPaths,
-  tunnelSupervisorLeaseStatus,
-} from "./tunnelClient.ts";
-
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -30,73 +29,60 @@ export async function getChatGptWebCodexDoctorStatus(connection: {
   const connectionId = typeof connection.id === "string" ? connection.id : "";
   const data = record(connection.providerSpecificData);
   const paths = connectionRuntimePaths(connectionId);
-  const tunnelPaths = tunnelClientPaths();
-  const cdpConfigured = Boolean(process.env.CHATGPT_WEB_CODEX_CDP_URL?.trim());
+  const accountLogin = isWebAccountCredential(connection.apiKey);
+  const cdpConfigured = !accountLogin && Boolean(process.env.CHATGPT_WEB_CODEX_CDP_URL?.trim());
   const chrome = detectChromeExecutable(
     typeof data.chromeExecutablePath === "string" ? data.chromeExecutablePath : undefined
   );
+  const bundledChromium =
+    !chrome && !cdpConfigured
+      ? await loadPatchright().then(
+          ({ chromium }) => existsSync(chromium.executablePath()),
+          () => false
+        )
+      : false;
   let storageState = false;
   let login = false;
   let solAvailable = data.solAvailable !== false;
   let proAvailable = data.proAvailable === true;
   let credential = false;
   try {
-    const secrets = decodeChatGptWebCodexSecrets(String(connection.apiKey || ""));
-    credential = Boolean(secrets.storageState);
-    if (credential) ensureConnectionStorageStateFromCredential(connectionId, secrets);
-    storageState = existsSync(paths.storageStatePath);
-    login = browserLoginStateExists({ storageStatePath: paths.storageStatePath });
-    if (login) {
-      try {
-        const marker = JSON.parse(
-          readFileSync(`${paths.storageStatePath}.verified.json`, "utf8")
-        ) as Record<string, unknown>;
-        if (typeof marker.solAvailable === "boolean") solAvailable = marker.solAvailable;
-        if (typeof marker.proAvailable === "boolean") proAvailable = marker.proAvailable;
-      } catch {
-        // Marker detail is optional.
+    if (accountLogin) {
+      credential = true;
+      login = data.browserVerified === true;
+    } else {
+      const secrets = decodeChatGptWebCodexSecrets(String(connection.apiKey || ""));
+      credential = Boolean(secrets.storageState);
+      if (credential) ensureConnectionStorageStateFromCredential(connectionId, secrets);
+      storageState = existsSync(paths.storageStatePath);
+      login = browserLoginStateExists({ storageStatePath: paths.storageStatePath });
+      if (login) {
+        const stored = storedBrowserLoginCapabilities({ storageStatePath: paths.storageStatePath });
+        solAvailable = stored.solAvailable ?? solAvailable;
+        proAvailable = stored.proAvailable ?? proAvailable;
       }
     }
   } catch {
     credential = false;
   }
 
-  let tunnel = {
-    ok: false,
-    processRunning: false,
-    healthy: false,
-    ready: false,
-    detail: "not checked",
-  };
-  try {
-    if (existsSync(tunnelPaths.binary)) tunnel = await getTunnelRuntimeStatus({});
-  } catch (error) {
-    tunnel.detail = sanitizeErrorMessage(error instanceof Error ? error.message : error);
-  }
-
   const runtime = getChatGptWebCodexRuntimeCounts();
-  const lease = tunnelSupervisorLeaseStatus();
   return {
     browser: {
-      ready: Boolean(chrome || cdpConfigured),
-      mode: cdpConfigured ? "internal-cdp" : chrome ? "local-chromium" : "unavailable",
+      ready: Boolean(chrome || bundledChromium || cdpConfigured),
+      mode: accountLogin
+        ? "account-login"
+        : cdpConfigured
+          ? "internal-cdp"
+          : chrome || bundledChromium
+            ? "local-chromium"
+            : "unavailable",
     },
     storageState: { ready: storageState && credential },
     login: { ready: login },
-    temporaryChats: { ready: login },
-    tunnelBinary: { ready: existsSync(tunnelPaths.binary) },
-    tunnel: {
-      ready: tunnel.ok,
-      processRunning: tunnel.processRunning,
-      healthy: tunnel.healthy,
-      detail: tunnel.detail,
-    },
-    connector: {
-      ready: typeof data.connectorName === "string" && data.connectorName.trim().length > 0,
-    },
-    toolRoundtrip: { ready: tunnel.ok && runtime.brokers > 0 },
+    chatComposer: { ready: login },
+    tools: { mode: "text", execution: "client" },
     runtime,
-    lease,
     solAvailable,
     proAvailable,
     recovery: {

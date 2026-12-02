@@ -118,6 +118,20 @@ const RAW_CONFIGS: TokenExtractionConfig[] = [
     { cookieDomain: ".google.com" }
   ),
 
+  // ── Gemini Web (Task Mode) ────────────────────────────────
+  config(
+    "gemini-web-task",
+    "Gemini Web (Task Mode)",
+    "https://gemini.google.com/app",
+    "https://gemini.google.com",
+    [
+      { type: "cookie", name: "__Secure-1PSID", domain: ".google.com" },
+      { type: "cookie", name: "__Secure-1PSIDTS", domain: ".google.com" },
+    ],
+    "Log in to your Google account at gemini.google.com. Both __Secure-1PSID and __Secure-1PSIDTS cookies will be extracted.",
+    { cookieDomain: ".google.com" }
+  ),
+
   // ── Grok Web ──────────────────────────────────────────────
   config(
     "grok-web",

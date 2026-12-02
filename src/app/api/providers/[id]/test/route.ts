@@ -31,6 +31,10 @@ import {
   shouldFallbackToPublicCodeSuggestions,
 } from "@/lib/oauth/gitlab";
 import { providerAllowsOptionalApiKey } from "@/shared/constants/providers";
+import {
+  isWebAccountCredential,
+  isWebAccountProvider,
+} from "@omniroute/open-sse/utils/webAccountCredentials.ts";
 import { shouldUseApiKeyConnectionTest } from "./webSessionTestDispatch";
 import { testCodexAppServerConnection, makeDiagnosis } from "./codexAppServerHealth";
 import { persistConnectionTestHealth } from "./connectionTestHealth";
@@ -927,13 +931,30 @@ export async function testOAuthConnection(
  * Test API key connection
  */
 async function testApiKeyConnection(connection: any, allowLocalSpawn = true) {
-  const requiresApiKey = !providerAllowsOptionalApiKey(connection.provider);
+  const browserProvider = isWebAccountProvider(connection.provider);
+  const requiresApiKey = !browserProvider && !providerAllowsOptionalApiKey(connection.provider);
   if (requiresApiKey && !connection.apiKey) {
     const error = "Missing API key";
     return {
       valid: false,
       error,
       diagnosis: makeDiagnosis("auth_missing", "local", error, "missing_api_key"),
+    };
+  }
+
+  if (
+    browserProvider &&
+    !allowLocalSpawn &&
+    (connection.provider !== "chatgpt-web-codex" ||
+      isWebAccountCredential(connection.apiKey) ||
+      !process.env.CHATGPT_WEB_CODEX_CDP_URL?.trim())
+  ) {
+    const error = "Run this browser connection test from the OmniRoute host.";
+    return {
+      valid: false,
+      skipped: true,
+      error,
+      diagnosis: classifyFailure({ error, unsupported: true, provider: connection.provider }),
     };
   }
 
@@ -944,6 +965,7 @@ async function testApiKeyConnection(connection: any, allowLocalSpawn = true) {
       providerSpecificData: connection.providerSpecificData,
       allowLocalSpawn,
       credentials: {
+        connectionId: connection.id,
         accessToken: connection.accessToken,
         refreshToken: connection.refreshToken,
         expiresAt: connection.expiresAt,
@@ -951,13 +973,21 @@ async function testApiKeyConnection(connection: any, allowLocalSpawn = true) {
     })
   );
 
-  if (result.unsupported) {
-    const error = "Provider test not supported";
+  if (result.unsupported || (browserProvider && Number(result.statusCode) >= 500)) {
+    const error = result.unsupported
+      ? "Provider test not supported"
+      : result.error || "Browser connection test unavailable";
     return {
       valid: false,
       skipped: true,
       error,
-      diagnosis: classifyFailure({ error, unsupported: true, provider: connection.provider }),
+      statusCode: result.statusCode ?? null,
+      diagnosis: classifyFailure({
+        error,
+        statusCode: result.statusCode,
+        unsupported: result.unsupported === true,
+        provider: connection.provider,
+      }),
     };
   }
 
@@ -1093,7 +1123,12 @@ export async function testSingleConnection(
   // it on (new connections start isActive:false and would stay off /v1/models forever), unless an
   // operator switched it off or the caller passed activateUnverified:false (#16190).
   if (result.skipped === true) {
-    if (latest.isActive !== true && !operatorDisabled && options.activateUnverified !== false) {
+    if (
+      !isWebAccountProvider(provider) &&
+      latest.isActive !== true &&
+      !operatorDisabled &&
+      options.activateUnverified !== false
+    ) {
       try {
         await updateProviderConnection(connectionId, { isActive: true });
       } catch (activateError) {

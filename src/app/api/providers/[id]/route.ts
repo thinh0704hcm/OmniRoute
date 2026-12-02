@@ -1,3 +1,9 @@
+import {
+  classifyWebAccountCredential,
+  isWebAccountProvider,
+  isWebAccountCredential,
+} from "@omniroute/open-sse/utils/webAccountCredentials.ts";
+import { isEncryptionEnabled } from "@/lib/db/encryption";
 import { NextResponse } from "next/server";
 import { getAuditRequestContext, logAuditEvent } from "@/lib/compliance/index";
 import {
@@ -109,7 +115,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
 
     // Hide or mask sensitive fields
     const result: Record<string, any> = { ...connection };
-    if (!revealKeys) {
+    if (!revealKeys || isWebAccountCredential(result.apiKey)) {
       result.apiKey = result.apiKey ? maskStoredApiKey(result.apiKey) : undefined;
     }
     delete result.accessToken;
@@ -229,7 +235,23 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
     if (defaultModel !== undefined) updateData.defaultModel = defaultModel;
     if (isActive !== undefined) updateData.isActive = isActive;
     if (apiKey && canUpdateProviderApiKey(existing.authType, existing.provider)) {
-      if (existing.provider === "chatgpt-web-codex") {
+      let credential: string = apiKey;
+      if (isWebAccountProvider(existing.provider)) {
+        try {
+          credential = classifyWebAccountCredential(existing.provider, apiKey).value;
+        } catch (error) {
+          return NextResponse.json({ error: sanitizeErrorMessage(error) }, { status: 400 });
+        }
+      }
+      if (isWebAccountProvider(existing.provider) && isWebAccountCredential(credential)) {
+        try {
+          if (!isEncryptionEnabled())
+            throw new Error("Web account login requires STORAGE_ENCRYPTION_KEY.");
+          updateData.apiKey = credential;
+        } catch (error) {
+          return NextResponse.json({ error: sanitizeErrorMessage(error) }, { status: 400 });
+        }
+      } else if (existing.provider === "chatgpt-web-codex") {
         const validationId =
           incomingPsd && typeof incomingPsd.validationId === "string"
             ? incomingPsd.validationId
@@ -240,10 +262,14 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
             decodeChatGptWebCodexSecrets,
             encodeChatGptWebCodexSecrets,
           } = await import("@omniroute/open-sse/services/chatgptWebCodexAdmin.ts");
-          const incomingSecrets = decodeChatGptWebCodexSecrets(apiKey);
-          const existingSecrets = decodeChatGptWebCodexSecrets(existing.apiKey || "");
+          const incomingSecrets = decodeChatGptWebCodexSecrets(credential);
+          const existingSecrets =
+            existing.apiKey && !isWebAccountCredential(existing.apiKey)
+              ? decodeChatGptWebCodexSecrets(existing.apiKey)
+              : {};
           const encoded = encodeChatGptWebCodexSecrets({
             cookie: incomingSecrets.cookie,
+            storageState: incomingSecrets.storageState,
             runtimeKey: incomingSecrets.runtimeKey || existingSecrets.runtimeKey,
           });
           updateData.apiKey = finalizeValidatedChatGptWebCodexSecrets(
@@ -276,7 +302,7 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
           }
         }
       } else {
-        updateData.apiKey = apiKey;
+        updateData.apiKey = credential;
       }
     }
     if (testStatus !== undefined) updateData.testStatus = testStatus;

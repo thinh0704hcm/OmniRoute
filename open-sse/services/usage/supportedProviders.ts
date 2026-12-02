@@ -25,6 +25,8 @@ export const USAGE_SUPPORTED_PROVIDERS: readonly string[] = [
   "amazon-q",
   "github",
   "codex",
+  "chatgpt-web-codex",
+  "gemini-web-task",
   "claude",
   "anthropic",
   "cursor",

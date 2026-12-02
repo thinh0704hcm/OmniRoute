@@ -134,6 +134,13 @@ async function stopWebhookDeliveriesBefore(deadline: number): Promise<void> {
  */
 async function cleanup(): Promise<void> {
   try {
+    try {
+      const { stopWebAccountSessions } =
+        await import("@omniroute/open-sse/utils/webAccountLogin.ts");
+      await stopWebAccountSessions();
+    } catch {
+      /* Browser providers may be absent from optional runtimes. */
+    }
     const [
       { closeAuditDb },
       { shutdownDbInstance },

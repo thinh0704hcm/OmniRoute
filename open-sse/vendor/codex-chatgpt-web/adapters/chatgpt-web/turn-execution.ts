@@ -1,6 +1,6 @@
 /* Adapted from miuuyy/codex-chatgpt-web v4.0.7 commit b59d7dc51b84fb1f465ff1d00f5207f3b2b4a494 (MIT). */
 import { createHash } from "node:crypto";
-import type { AdapterEvent, CodexParsedRequest } from "../../types";
+import type { AdapterEvent, CodexParsedRequest, CodexUsage } from "../../types";
 import type { BrokerToolRequest } from "./turn-broker";
 import { chatGptBrowserTabClosedError } from "./adapter-error";
 import {
@@ -154,6 +154,11 @@ interface ChatGptTurnRuntimeBase {
   trace: ChatGptTraceFeed;
   text: ChatGptTextFeed;
   usageInput?: CodexParsedRequest;
+  measuredUsage?: CodexUsage;
+  webReply?: {
+    bufferText: boolean;
+    finish(answer: string, validate?: (answer: string) => void): BrokerToolRequest[];
+  };
   conversationKey?: string;
   releaseRetainedConversation?: () => Promise<void>;
   /** Idempotently retire the turn-bound MCP capability after browser and observer settlement. */

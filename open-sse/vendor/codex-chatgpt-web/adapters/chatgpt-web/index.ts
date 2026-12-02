@@ -1,5 +1,6 @@
 /* Adapted from miuuyy/codex-chatgpt-web v4.0.7 commit b59d7dc51b84fb1f465ff1d00f5207f3b2b4a494 (MIT). */
 import { createHash } from "node:crypto";
+import { webConversationCaller } from "../../../../utils/webConversationHeads.ts";
 import { resolve } from "node:path";
 import { defaultBrokerEndpoint, expandUserPath, resolveBrokerEndpoint } from "../../config";
 import { releaseLauncherRetainedConversation } from "../../launcher-browser-host";
@@ -60,6 +61,8 @@ import {
   settleActiveCompactionSource,
 } from "./compaction-handoff";
 import { chatGptConversationKey, retainedConversationResumeRequest } from "./conversation-key";
+import { createChatGptTextTools } from "./text-tools";
+import { chatGptWebConversation } from "./web-conversation";
 
 function brokerSocketPath(provider: CodexProviderConfig): string {
   const configured = provider.chatgptWeb?.brokerSocketPath?.trim();
@@ -142,22 +145,52 @@ function cancellableBrowserTurn(
 }
 
 export function chatGptWebExecutionNamespace(provider: CodexProviderConfig): string {
+  const { authenticatedBrowser, ...chatgptWeb } = provider.chatgptWeb ?? {};
   return createHash("sha256")
     .update(
       JSON.stringify({
         baseUrl: provider.baseUrl,
-        chatgptWeb: provider.chatgptWeb ?? {},
+        chatgptWeb: {
+          ...chatgptWeb,
+          ...(authenticatedBrowser ? { browserSession: authenticatedBrowser.id } : {}),
+        },
       })
     )
     .digest("hex");
 }
 
+function managedRoundKey(parsed: CodexParsedRequest): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        chatGptTurnRoundKey(parsed),
+        parsed.context.systemPrompt,
+        parsed.context.tools,
+        parsed.options,
+      ])
+    )
+    .digest("hex");
+}
+
+function nativeExecutionKey(
+  provider: CodexProviderConfig,
+  parsed: CodexParsedRequest,
+  headers?: Headers
+): string {
+  const namespace = chatGptWebExecutionNamespace(provider);
+  if (provider.chatgptWeb?.textTools && !parsed._compactionRequest) {
+    return `${namespace}:${webConversationCaller(headers)}:${managedRoundKey(parsed)}`;
+  }
+  return `${namespace}:${chatGptTurnExecutionKey(parsed)}`;
+}
+
 export function chatGptWebTraceId(
   provider: CodexProviderConfig,
-  parsed: CodexParsedRequest
+  parsed: CodexParsedRequest,
+  headers?: Headers
 ): string {
   return createHash("sha256")
-    .update(`${chatGptWebExecutionNamespace(provider)}:${chatGptTurnExecutionKey(parsed)}`)
+    .update(nativeExecutionKey(provider, parsed, headers))
     .digest("hex")
     .slice(0, 12);
 }
@@ -362,7 +395,8 @@ export function createChatGptWebAdapter(
     parsed: CodexParsedRequest,
     environment: ReturnType<typeof extractChatGptTurnEnvironment> | undefined,
     traceId: string,
-    turnCapabilities: ChatGptWebCapabilities
+    turnCapabilities: ChatGptWebCapabilities,
+    headers: Headers
   ): ChatGptTurnRuntime => {
     const mode = resolveChatGptWebModelMode(
       parsed.modelId,
@@ -371,6 +405,7 @@ export function createChatGptWebAdapter(
     );
     const identity = extractChatGptTurnIdentity(parsed);
     const captureLunaCheckpoint =
+      !provider.chatgptWeb?.conversationScope &&
       parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID &&
       !parsed._compactionRequest &&
       Boolean(identity.threadId && identity.turnId);
@@ -394,12 +429,18 @@ export function createChatGptWebAdapter(
             await releaseLauncherRetainedConversation(retainedLauncherDescriptor, conversationKey);
           }
         : undefined;
+    const textTools = provider.chatgptWeb?.textTools ? createChatGptTextTools(parsed) : undefined;
+    const webConversation = provider.chatgptWeb?.conversationScope
+      ? chatGptWebConversation(parsed, provider.chatgptWeb.conversationScope, headers)
+      : undefined;
+    let observedConversation: { url: string; lastTurn: string } | undefined;
     const compileOptionsFor = (input: CodexParsedRequest) => {
       const experimentalMultipartParts = experimentalBiggerContext
         ? resolveBiggerContextMultipartParts(input, turnCapabilities)
         : undefined;
       return {
         captureLunaCheckpoint,
+        textToolPrompt: textTools?.prompt,
         ...(experimentalMultipartParts !== undefined ? { experimentalMultipartParts } : {}),
       };
     };
@@ -441,6 +482,15 @@ export function createChatGptWebAdapter(
           },
         };
     if (!mode.localTools) {
+      let promptInput = webConversation?.input ?? checkpointInput.parsed;
+      let measuredUsage: CodexUsage | undefined;
+      const prepare = async () => ({
+        ...compileChatGptWebPrompt(promptInput, turnCapabilities, undefined, {
+          ...compileOptionsFor(promptInput),
+          continuedConversation: promptInput !== parsed && webConversation?.resume !== undefined,
+        }),
+        release: () => {},
+      });
       const browserTurn = cancellableBrowserTurn(
         finalizeCheckpoint(
           worker.run({
@@ -448,15 +498,22 @@ export function createChatGptWebAdapter(
             modelId: parsed.modelId,
             reasoning: parsed.options.reasoning,
             capabilities: turnCapabilities,
-            prepare: async () => ({
-              ...compileChatGptWebPrompt(
-                checkpointInput.parsed,
-                turnCapabilities,
-                undefined,
-                compileOptionsFor(checkpointInput.parsed)
-              ),
-              release: () => {},
-            }),
+            codexPickerSelection: provider.chatgptWeb?.codexPickerSelection,
+            prepare,
+            ...(webConversation
+              ? {
+                  webConversation: {
+                    resume: webConversation.resume,
+                    prepareFresh: () => {
+                      promptInput = parsed;
+                      return prepare();
+                    },
+                    onUrl: (url: string, lastTurn: string) => {
+                      observedConversation = { url, lastTurn };
+                    },
+                  },
+                }
+              : {}),
             abortSignal: browserAbort.signal,
             ...(parsed._compactionRequest ? { compaction: true } : {}),
             ...submissionLifecycle,
@@ -473,6 +530,13 @@ export function createChatGptWebAdapter(
                 ...(continuation ? { continuation: true } : {}),
               }),
             onTextDelta: (delta) => text.push(delta),
+            ...(provider.chatgptWeb?.codexPickerSelection
+              ? {
+                  onUsage: (usage: CodexUsage) => {
+                    measuredUsage = usage;
+                  },
+                }
+              : {}),
             ...(captureLunaCheckpoint
               ? {
                   captureLunaCheckpoint: true,
@@ -489,7 +553,35 @@ export function createChatGptWebAdapter(
         physicalSettlement: browserTurn.physicalSettlement,
         trace,
         text,
-        usageInput: checkpointInput.parsed,
+        get usageInput() {
+          return promptInput;
+        },
+        get measuredUsage() {
+          return measuredUsage;
+        },
+        ...(textTools || webConversation
+          ? {
+              webReply: {
+                bufferText: Boolean(textTools),
+                finish(answer: string, validate?: (answer: string) => void) {
+                  const calls = textTools?.read(answer, traceId) ?? [];
+                  if (!calls.length) validate?.(answer);
+                  if (observedConversation) {
+                    webConversation?.remember(
+                      observedConversation.url,
+                      {
+                        role: "assistant",
+                        text: calls.length ? "" : answer,
+                        calls: textTools?.replay(calls) ?? [],
+                      },
+                      observedConversation.lastTurn
+                    );
+                  }
+                  return calls;
+                },
+              },
+            }
+          : {}),
         submission,
         cancel: browserTurn.cancel,
       };
@@ -667,7 +759,8 @@ export function createChatGptWebAdapter(
                 parsed,
                 undefined,
                 `${handoffTraceId}_fallback`,
-                turnCapabilities
+                turnCapabilities,
+                incoming.headers
               );
               try {
                 const rawSummary = await fallbackRuntime.browser;
@@ -787,16 +880,20 @@ export function createChatGptWebAdapter(
           const responseExecutionKey = `${executionNamespace}:${chatGptCompactionSourceExecutionKey(parsed)}`;
           await chatGptTurnSessions.retireAndWait(responseExecutionKey, incoming.abortSignal);
         }
-        const executionKey = `${executionNamespace}:${chatGptTurnExecutionKey(parsed)}`;
-        const ownerKey = `${executionNamespace}:${chatGptThreadOwnershipKey(parsed)}`;
-        const traceId = createHash("sha256").update(executionKey).digest("hex").slice(0, 12);
+        const executionKey = nativeExecutionKey(provider, parsed, incoming.headers);
+        const ownerNamespace = provider.chatgptWeb?.textTools
+          ? `${executionNamespace}:${webConversationCaller(incoming.headers)}`
+          : executionNamespace;
+        const ownerKey = `${ownerNamespace}:${chatGptThreadOwnershipKey(parsed)}`;
+        const traceId = chatGptWebTraceId(provider, parsed, incoming.headers);
         const session = await chatGptTurnSessions.getOrCreateAfterOwnerRetirement(
           executionKey,
           ownerKey,
-          () => startRuntime(parsed, environment, traceId, turnCapabilities),
+          () => startRuntime(parsed, environment, traceId, turnCapabilities, incoming.headers),
           traceId,
           incoming.abortSignal
         );
+        const bufferFinalText = bufferStructuredOutput || session.runtime.webReply?.bufferText;
         const roundKey = chatGptTurnRoundKey(parsed);
         const emitRoundEvents = (events: readonly AdapterEvent[]): void => {
           // Journal the complete synchronous event batch before touching the HTTP observer. If the
@@ -811,6 +908,34 @@ export function createChatGptWebAdapter(
           emitRoundEvents(events);
         };
         const emitRoundEvent = (event: AdapterEvent): void => emitRoundEvents([event]);
+        const emitFinalReply = (answer: string, reasoning: string[]) => {
+          if (session.runtime.text.value() !== answer) {
+            throw new Error(
+              "ChatGPT browser Markdown stream did not reproduce the completed answer"
+            );
+          }
+          const reply = session.runtime.webReply;
+          const calls = reply?.finish(answer, structuredOutputValidator) ?? [];
+          if (!reply) structuredOutputValidator?.(answer);
+          const evidence = calls.length
+            ? { toolRequests: calls, reasoning }
+            : { answer, reasoning };
+          const usage =
+            session.runtime.measuredUsage ??
+            estimateChatGptWebUsage(
+              session.runtime.usageInput ?? currentUsageInput(parsed),
+              evidence,
+              turnCapabilities
+            );
+          emitRoundBatch((buffer) => {
+            if (calls.length) {
+              emitToolBatch(calls, usage, buffer);
+            } else {
+              if (bufferFinalText) emitTextDeltas([answer], buffer);
+              emitBrowserCompletion({ type: "final", answer }, usage, buffer);
+            }
+          });
+        };
         try {
           await session.runExclusive(async () => {
             const replay = session.roundEvents(roundKey);
@@ -832,39 +957,24 @@ export function createChatGptWebAdapter(
                 roundKey,
                 trace.map((event) => event.text)
               );
-              if (replay.length === 0 && !parsed._compactionRequest) {
+              if (
+                replay.length === 0 &&
+                !parsed._compactionRequest &&
+                !provider.chatgptWeb?.textTools
+              ) {
                 emitRoundBatch((buffer) =>
                   emitReadOnlyContextWarning(parsed, turnCapabilities, buffer)
                 );
               }
               emitRoundBatch((buffer) => emitTraceEvents(trace, buffer));
               const completedTextDeltas = session.runtime.text.drain();
-              if (!bufferStructuredOutput) {
+              if (!bufferFinalText) {
                 emitRoundBatch((buffer) => emitTextDeltas(completedTextDeltas, buffer));
-              }
-              if (session.runtime.text.value() !== settled.answer) {
-                throw new Error(
-                  "ChatGPT browser Markdown stream did not reproduce the completed answer"
-                );
-              }
-              structuredOutputValidator?.(settled.answer);
-              if (bufferStructuredOutput) {
-                emitRoundBatch((buffer) => emitTextDeltas([settled.answer], buffer));
               }
               const reasoning = session.roundReasoning(roundKey);
               session.setFinalReasoning(reasoning);
               session.setFinalEvents(session.roundEvents(roundKey));
-              emitRoundBatch((buffer) =>
-                emitBrowserCompletion(
-                  settled,
-                  estimateChatGptWebUsage(
-                    currentUsageInput(parsed),
-                    { answer: settled.answer, reasoning },
-                    turnCapabilities
-                  ),
-                  buffer
-                )
-              );
+              emitFinalReply(settled.answer, reasoning);
               session.completeRound(roundKey);
               chatGptWebTurnRetryPolicy.clear(retryKey);
               return;
@@ -924,10 +1034,13 @@ export function createChatGptWebAdapter(
                 emitRoundBatch((buffer) => emitTraceEvents(trace, buffer));
               };
               const emitNewText = (deltas: string[]) => {
-                if (!bufferStructuredOutput)
-                  emitRoundBatch((buffer) => emitTextDeltas(deltas, buffer));
+                if (!bufferFinalText) emitRoundBatch((buffer) => emitTextDeltas(deltas, buffer));
               };
-              if (replay.length === 0 && !parsed._compactionRequest) {
+              if (
+                replay.length === 0 &&
+                !parsed._compactionRequest &&
+                !provider.chatgptWeb?.textTools
+              ) {
                 emitRoundBatch((buffer) =>
                   emitReadOnlyContextWarning(parsed, turnCapabilities, buffer)
                 );
@@ -987,26 +1100,7 @@ export function createChatGptWebAdapter(
                   session.setFinalEvents(session.roundEvents(roundKey));
                   if (turnToken) await broker.revoke(turnToken);
                   if (completedOutcome.type === "error") throw completedOutcome.error;
-                  if (session.runtime.text.value() !== completedOutcome.answer) {
-                    throw new Error(
-                      "ChatGPT browser Markdown stream did not reproduce the completed answer"
-                    );
-                  }
-                  structuredOutputValidator?.(completedOutcome.answer);
-                  if (bufferStructuredOutput) {
-                    emitRoundBatch((buffer) => emitTextDeltas([completedOutcome.answer], buffer));
-                  }
-                  emitRoundBatch((buffer) =>
-                    emitBrowserCompletion(
-                      completedOutcome,
-                      estimateChatGptWebUsage(
-                        currentUsageInput(parsed),
-                        { answer: completedOutcome.answer, reasoning: roundReasoning },
-                        turnCapabilities
-                      ),
-                      buffer
-                    )
-                  );
+                  emitFinalReply(completedOutcome.answer, roundReasoning);
                   session.completeRound(roundKey);
                   chatGptWebTurnRetryPolicy.clear(retryKey);
                   return;

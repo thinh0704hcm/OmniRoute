@@ -1,3 +1,9 @@
+import {
+  classifyWebAccountCredential,
+  isWebAccountProvider,
+  isWebAccountCredential,
+} from "@omniroute/open-sse/utils/webAccountCredentials.ts";
+import { isEncryptionEnabled } from "@/lib/db/encryption";
 import { projectProviderPrefixCollisions } from "@/lib/providers/providerPrefixCollision";
 import { getAllProviderLimitsCache } from "@/lib/db/providerLimits";
 import {
@@ -173,7 +179,12 @@ export async function GET(request: Request) {
         : undefined;
       return {
         ...c,
-        apiKey: revealKeys ? c.apiKey : c.apiKey ? maskStoredApiKey(c.apiKey) : undefined,
+        apiKey:
+          revealKeys && !isWebAccountCredential(c.apiKey)
+            ? c.apiKey
+            : c.apiKey
+              ? maskStoredApiKey(c.apiKey)
+              : undefined,
         accessToken: undefined,
         refreshToken: undefined,
         idToken: undefined,
@@ -311,6 +322,13 @@ export async function POST(request: Request) {
       providerSpecificData = normalizeQoderPatProviderData(providerSpecificData || {});
     }
 
+    if (isWebAccountProvider(provider) && typeof apiKey === "string" && apiKey.trim()) {
+      try {
+        persistedApiKey = classifyWebAccountCredential(provider, apiKey).value;
+      } catch (error) {
+        return NextResponse.json({ error: sanitizeErrorMessage(error) }, { status: 400 });
+      }
+    }
     if (provider === "chatgpt-web" && typeof apiKey === "string") {
       try {
         persistedApiKey = JSON.stringify(normalizeChatGptWebStorageState(JSON.parse(apiKey)));
@@ -332,7 +350,14 @@ export async function POST(request: Request) {
       }
     }
 
-    if (provider === "chatgpt-web-codex") {
+    if (isWebAccountProvider(provider) && isWebAccountCredential(persistedApiKey)) {
+      if (!isEncryptionEnabled()) {
+        return NextResponse.json(
+          { error: "Web account login requires STORAGE_ENCRYPTION_KEY." },
+          { status: 400 }
+        );
+      }
+    } else if (provider === "chatgpt-web-codex") {
       const validationId =
         providerSpecificData && typeof providerSpecificData.validationId === "string"
           ? providerSpecificData.validationId
@@ -340,7 +365,10 @@ export async function POST(request: Request) {
       try {
         const { finalizeValidatedChatGptWebCodexSecrets } =
           await import("@omniroute/open-sse/services/chatgptWebCodexAdmin.ts");
-        const finalized = finalizeValidatedChatGptWebCodexSecrets(apiKey || "", validationId);
+        const finalized = finalizeValidatedChatGptWebCodexSecrets(
+          persistedApiKey || "",
+          validationId
+        );
         persistedApiKey = finalized.encodedCredential;
         providerSpecificData = { ...(providerSpecificData || {}) };
         delete providerSpecificData.validationId;

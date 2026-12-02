@@ -31,6 +31,7 @@ import {
 } from "@/lib/tokenHealthCheckCopilot";
 import { checkCursorConnectionIfNeeded } from "@/lib/tokenHealthCheckCursor";
 import { checkKimiWebConnectionIfNeeded } from "@/lib/tokenHealthCheckKimi";
+import { rotateGeminiCookieIfIdle } from "@/lib/tokenHealthCheckGeminiRotation";
 import {
   checkWebCookieConnectionIfNeeded,
   isWebCookieHealthProbeCandidate,
@@ -751,8 +752,24 @@ export async function checkConnection(conn: any) {
   // provider without its own bespoke leaf above. Kimi-web already returned.
   if (isWebCookieHealthProbeCandidate(conn.provider)) {
     const now = new Date().toISOString();
+    // Idle Gemini cookies are refreshed via RotateCookies first so the probe below
+    // verifies the cookie the next request will actually send.
+    let rotatedApiKey: string | null = null;
+    try {
+      rotatedApiKey = await rotateGeminiCookieIfIdle({ conn, now, logWarn, logPrefix: LOG_PREFIX });
+    } catch (err) {
+      logWarn(`${LOG_PREFIX} gemini cookie rotation skipped for ${conn.id}: ${String(err)}`);
+    }
     await checkWebCookieConnectionIfNeeded({
-      conn,
+      conn: rotatedApiKey
+        ? {
+            id: conn.id,
+            provider: conn.provider,
+            apiKey: rotatedApiKey,
+            providerSpecificData: conn.providerSpecificData,
+            lastHealthCheckAt: conn.lastHealthCheckAt,
+          }
+        : conn,
       now,
       intervalMin,
       log,

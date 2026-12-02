@@ -16,3 +16,5 @@ export {
   encodeChatGptWebCodexSecrets,
   type ChatGptWebCodexSecrets,
 } from "../executors/chatgpt-web-codex/credentials.ts";
+export { probeChatGptWebCodexBrowser } from "../executors/chatgpt-web-codex/browserProbe.ts";
+export { readCodexWebModelCatalog } from "../executors/chatgpt-web-codex/models.ts";

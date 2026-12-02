@@ -30,7 +30,6 @@ import path from "node:path";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExecuteInput } from "../../open-sse/executors/base.ts";
 
 const isolatedRoot = mkdtempSync(join(tmpdir(), "omniroute-local-backends-drain-"));
 // The Devin bridge refuses a HOME that is not inside a `.sandbox` segment.
@@ -44,8 +43,14 @@ fs.mkdirSync(process.env.DATA_DIR, { recursive: true });
 
 const { CodexAppServerExecutor } = await import("../../open-sse/executors/codex-app-server.ts");
 const { ChatGptWebCodexExecutor } = await import("../../open-sse/executors/chatgpt-web-codex.ts");
-const { decodeChatGptWebCodexSecrets, encodeChatGptWebCodexSecrets } =
+const { encodeChatGptWebCodexSecrets } =
   await import("../../open-sse/executors/chatgpt-web-codex/credentials.ts");
+const { ensureConnectionStorageStateFromCredential } =
+  await import("../../open-sse/executors/chatgpt-web-codex/storageState.ts");
+const { ChatGptBrowserWorker } =
+  await import("../../open-sse/vendor/codex-chatgpt-web/adapters/chatgpt-web/browser-worker.ts");
+const { writeVerificationMarker } =
+  await import("../../open-sse/vendor/codex-chatgpt-web/browser-login.ts");
 const { DevinCliAgenticExecutor } = await import("../../open-sse/executors/devin-cli-agentic.ts");
 const { FORMATS } = await import("../../open-sse/translator/formats.ts");
 const { normalizeStreamFailurePayload } = await import("../../open-sse/utils/streamErrorFormat.ts");
@@ -166,19 +171,14 @@ function writeFailingChrome(dir: string): string {
   return scriptFile;
 }
 
-type CodexCredentialOptions = {
-  importedCookie?: boolean;
-  onCredentialsRefreshed?: ExecuteInput["onCredentialsRefreshed"];
-};
-
-async function runChatGptWebTurn(stream: boolean, options?: CodexCredentialOptions) {
+async function runChatGptWebTurn(stream: boolean, verified = false) {
   const chromeExecutablePath = writeFailingChrome(isolatedRoot);
   // Only an operator-configured browser is launched (#18358): a stored
   // chromeExecutablePath is honoured only when it matches CHATGPT_WEB_CODEX_CHROME_PATH.
   const oldChromePath = process.env.CHATGPT_WEB_CODEX_CHROME_PATH;
   process.env.CHATGPT_WEB_CODEX_CHROME_PATH = chromeExecutablePath;
   try {
-    return await runChatGptWebTurnWith(chromeExecutablePath, stream, options);
+    return await runChatGptWebTurnWith(chromeExecutablePath, stream, verified);
   } finally {
     if (oldChromePath === undefined) delete process.env.CHATGPT_WEB_CODEX_CHROME_PATH;
     else process.env.CHATGPT_WEB_CODEX_CHROME_PATH = oldChromePath;
@@ -188,12 +188,19 @@ async function runChatGptWebTurn(stream: boolean, options?: CodexCredentialOptio
 async function runChatGptWebTurnWith(
   chromeExecutablePath: string,
   stream: boolean,
-  { importedCookie, onCredentialsRefreshed }: CodexCredentialOptions = {}
+  verified: boolean
 ) {
-  const encoded = encodeChatGptWebCodexSecrets({
-    storageState: { cookies: [], origins: [] },
-    runtimeKey: "k",
-  });
+  const connectionId = verified ? "conn_drain_verified" : "conn_drain_probe";
+  const secrets = { storageState: { cookies: [], origins: [] } };
+  const catalog = [{ id: "gpt-5.6-luna", name: "GPT-5.6 Luna", efforts: ["low" as const] }];
+  if (verified) {
+    const storageStatePath = ensureConnectionStorageStateFromCredential(connectionId, secrets);
+    writeVerificationMarker(storageStatePath, {
+      codexWebModels: catalog,
+      solAvailable: false,
+      proAvailable: false,
+    });
+  }
   const executor = new ChatGptWebCodexExecutor();
   return executor.execute({
     model: "luna",
@@ -205,56 +212,45 @@ async function runChatGptWebTurnWith(
     },
     stream,
     credentials: {
-      connectionId: "conn_drain_probe",
-      apiKey: importedCookie ? " " : encoded,
+      connectionId,
+      apiKey: encodeChatGptWebCodexSecrets(secrets),
       providerSpecificData: {
         chromeExecutablePath,
         solAvailable: false,
-        ...(importedCookie ? { cookie: encoded } : {}),
+        ...(verified ? { codexWebModels: catalog } : {}),
       },
     },
-    onCredentialsRefreshed,
     clientHeaders: { "user-agent": "codex_cli_rs/1.0" },
     clientResponseFormat: FORMATS.OPENAI_RESPONSES,
   } as never);
 }
 
-test("chatgpt web codex: a failure outside a drain keeps its own 502", async () => {
+test("chatgpt web codex: a browser launch failure outside a drain returns its own 503", async () => {
   setDraining(false);
   const response = responseOf(await runChatGptWebTurn(false));
+  assert.equal(response.status, 503, await response.clone().text());
+  const body = await response.json();
+  assert.equal(body.error.code, "chatgpt_browser_launch_failed");
+});
+
+test("chatgpt web codex: an established runtime failure outside a drain returns a Responses 502", async (t) => {
+  t.mock.method(ChatGptBrowserWorker.prototype, "run", async () => {
+    throw new Error("test turn failure");
+  });
+  const response = responseOf(await runChatGptWebTurn(false, true));
   assert.equal(response.status, 200, await response.clone().text());
   const body = JSON.parse(await response.text());
   assert.equal(body.status, "failed");
   assert.equal(runtimeVisibleStatus(body), 502);
 });
 
-test("chatgpt web codex: while draining the failed turn is answered 499", async () => {
+test("chatgpt web codex: a browser launch failure during drain returns 499", async () => {
   setDraining(true);
   const response = responseOf(await runChatGptWebTurn(false));
   assert.equal(response.status, 499, await response.clone().text());
   const body = JSON.parse(await response.text());
   assert.equal(body.error.type, "client_disconnected");
   assert.equal(body.error.code, "client_disconnected");
-});
-
-test("chatgpt web codex uses and refreshes an imported cookie without an API key", async () => {
-  const updates: Record<string, unknown>[] = [];
-  const response = responseOf(
-    await runChatGptWebTurn(false, {
-      importedCookie: true,
-      onCredentialsRefreshed: (update) => {
-        updates.push(update);
-      },
-    })
-  );
-  assert.equal(response.status, 200);
-  assert.equal(runtimeVisibleStatus(JSON.parse(await response.text())), 502);
-  const update = updates.at(-1);
-  assert.ok(update);
-  assert.equal(update.apiKey, undefined);
-  const metadata = update.providerSpecificData as { cookie: string; solAvailable: boolean };
-  assert.equal(metadata.solAvailable, false);
-  assert.equal(decodeChatGptWebCodexSecrets(metadata.cookie).runtimeKey, "k");
 });
 
 // ── Devin CLI agentic (local child process) ─────────────────────────────────

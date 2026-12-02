@@ -55,10 +55,15 @@ export const OPTIONAL_PACKS = [
   },
   {
     name: "browser-runtime",
-    packVersion: 1,
+    packVersion: 2,
     description:
       "Browser automation closure: Claude Turnstile solver and ChatGPT Web (Codex)/Gemini web executors",
-    packages: [{ name: "playwright" }, { name: "playwright-core" }],
+    packages: [
+      { name: "playwright" },
+      { name: "playwright-core" },
+      { name: "patchright" },
+      { name: "patchright-core" },
+    ],
   },
 ];
 

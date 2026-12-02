@@ -1,3 +1,4 @@
+import { isWebAccountCredential } from "@omniroute/open-sse/utils/webAccountCredentials.ts";
 import { NextResponse } from "next/server";
 import { validateApiKey, getProviderConnections, getModelAliases } from "@/models";
 import { getApiKeyMetadata } from "@/lib/db/apiKeys";
@@ -41,7 +42,7 @@ export async function POST(request) {
     // Shows at most a quarter of the value at each end, and never more than 4 characters.
     function maskSecret(value: string | null | undefined): string | null {
       if (!value) return null;
-      if (value.length <= 8) return "****";
+      if (value.length <= 8 || isWebAccountCredential(value)) return "****";
       const shown = Math.min(4, Math.floor(value.length / 4));
       return value.slice(0, shown) + "****" + value.slice(-shown);
     }
