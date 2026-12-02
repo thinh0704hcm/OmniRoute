@@ -70,6 +70,16 @@ test(
     const browser = await chromium.launch({ executablePath: chromiumPath, headless: true });
     t.after(() => browser.close());
     const context = await browser.newContext();
+    // The picker is read only from a signed-in page (readSignedInCodexPicker).
+    await context.addCookies([
+      {
+        name: "__Secure-next-auth.session-token",
+        value: "fixture-session",
+        domain: "chatgpt.com",
+        path: "/",
+        secure: true,
+      },
+    ]);
     await context.route("https://chatgpt.com/", (route) =>
       route.fulfill({
         contentType: "text/html",
