@@ -316,3 +316,65 @@ test(
     }
   }
 );
+
+test(
+  "Google phone approval supports Pixel/Gmail app challenges and SetSID transit redirects",
+  { skip: !executablePath && "Patchright Chromium is unavailable", timeout: 30_000 },
+  async () => {
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const context = await browser.newContext();
+      await context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin === google) {
+          if (url.pathname === "/ServiceLogin") {
+            return route.fulfill({
+              contentType: "text/html",
+              body: passwordPage.replace("/v3/signin/challenge/dp", "/v3/signin/challenge/az"),
+            });
+          }
+          if (url.pathname.endsWith("/az")) {
+            return route.fulfill({
+              contentType: "text/html",
+              body: `<!doctype html><h1>Check your Pixel 8</h1>
+                <p>Open the Gmail app and tap Yes, then tap 73</p>`,
+            });
+          }
+        }
+        if (url.origin === "https://accounts.youtube.com") {
+          return route.fulfill({
+            contentType: "text/html",
+            body: `<!doctype html><script>
+              setTimeout(() => location.replace("${gemini}/app"), 300);
+            </script>`,
+          });
+        }
+        if (url.origin === gemini) {
+          return route.fulfill({ contentType: "text/html", body: app });
+        }
+        return route.abort();
+      });
+      context.on("page", (page) => {
+        page.on("framenavigated", () => {
+          if (!page.url().endsWith("/az")) return;
+          setTimeout(() => {
+            void context
+              .addCookies([{ name: "__Secure-1PSID", value: "fixture-cookie", url: gemini }])
+              .then(() => page.goto("https://accounts.youtube.com/accounts/SetSID?continue=gemini"))
+              .catch(() => {});
+          }, 400);
+        });
+      });
+      const page = await context.newPage();
+      const matches: Array<string | undefined> = [];
+      await signInWebAccountPage(page, provider, withSeed, AbortSignal.timeout(15_000), {
+        allowPhoneApproval: true,
+        onPhoneApproval: (number) => matches.push(number),
+      });
+      assert.deepEqual(matches, ["73"]);
+      assert.equal(new URL(page.url()).origin, gemini);
+    } finally {
+      await browser.close();
+    }
+  }
+);

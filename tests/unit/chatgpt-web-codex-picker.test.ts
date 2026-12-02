@@ -798,3 +798,98 @@ test(
     });
   }
 );
+
+test(
+  "Codex picker waits for async Escape close before reopening and dismisses late Not now payment prompts",
+  { skip: !chromiumPath && "Chromium is unavailable", timeout: 25_000 },
+  async () => {
+    const asyncCloseFixture = `<!doctype html>
+      <div contenteditable="true" role="textbox" data-codex-composer="true" style="min-height:20px"></div>
+      <button id="model" data-codex-intelligence-trigger="true" aria-haspopup="menu" aria-controls="models" aria-expanded="false" onclick="toggle()">
+        <span class="ModelPickerTriggerModelGroup-fixture">GPT-6.2 Sol</span>
+      </button>
+      <div id="models" role="menu" hidden>
+        <div id="modelView">
+          <button role="menuitemradio" aria-checked="true" onclick="pick(this)">GPT-6.2 Sol</button>
+          <button role="menuitemradio" aria-checked="false" onclick="pick(this)">GPT-6.2 Astra</button>
+        </div>
+        <button id="viewToggle" data-model-picker-view-toggle="true" onclick="showEffort()">Effort</button>
+        <div id="effortView" hidden>
+          <div role="menuitem" tabindex="-1" aria-label="Intelligence" data-reasoning-slider="true" id="row" style="min-height:20px">
+            <div role="slider" id="slider" aria-valuemin="0" aria-valuemax="2" aria-valuenow="0" style="min-height:10px"></div>
+            <span role="status" id="effortStatus"></span>
+          </div>
+        </div>
+      </div>
+      <script>
+        const labels = ["Light", "Standard", "Extended"];
+        function update(value) {
+          slider.setAttribute("aria-valuenow", String(value));
+          effortStatus.textContent = "GPT-6.2 Astra " + labels[value] + ", " + (value + 1) + " of 3.";
+        }
+        update(0);
+        function toggle() {
+          models.hidden = !models.hidden;
+          model.setAttribute("aria-expanded", String(!models.hidden));
+          if (!models.hidden) {
+            modelView.hidden = false;
+            viewToggle.hidden = false;
+            effortView.hidden = true;
+          }
+        }
+        function closeMenuNow() {
+          models.hidden = true;
+          model.setAttribute("aria-expanded", "false");
+        }
+        function pick(button) {
+          model.firstElementChild.textContent = button.textContent;
+          for (const row of modelView.children) row.setAttribute("aria-checked", String(row === button));
+          // Stays open until Escape, matching Radix menus that wait for animation/Escape.
+        }
+        function showEffort() {
+          modelView.hidden = true;
+          viewToggle.hidden = true;
+          effortView.hidden = false;
+        }
+        row.addEventListener("keydown", (event) => {
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          const prev = Number(slider.getAttribute("aria-valuenow"));
+          update(Math.min(2, Math.max(0, prev + (event.key === "ArrowRight" ? 1 : -1))));
+        });
+        document.addEventListener("keydown", (event) => {
+          if (event.key === "Escape") setTimeout(closeMenuNow, 150);
+        });
+      </script>`;
+    const started = Date.now();
+    await withSliderPage(asyncCloseFixture, async (page) => {
+      await selectChatGptCodexPicker(page, { modelId: "gpt-6.2-astra", effort: "high" });
+      assert.ok(Date.now() - started < 5_000, "async Escape close must not stall menu reopen");
+      assert.equal(await page.locator("#slider").getAttribute("aria-valuenow"), "2");
+    });
+
+    const latePaymentFixture = `<!doctype html>
+      <div id="app-shell-sidebar">
+        <button aria-haspopup="dialog" onclick="items.hidden = false">Explore</button>
+      </div>
+      <div id="items" role="menu" hidden>
+        <button id="app-builtin:codex" role="menuitem" onclick="items.hidden = true; composer.hidden = false">Codex</button>
+      </div>
+      <div id="composer" contenteditable="true" data-codex-composer="true" hidden>Ready</div>
+      <dialog id="pay">
+        <h2>Review payment method</h2>
+        <button onclick="document.body.dataset.billingClicked = 'true'">Pay now</button>
+        <button onclick="this.closest('dialog').close(); composer.hidden = false;">Not now</button>
+      </dialog>
+      <script>
+        pay.hidden = true;
+        setTimeout(() => { pay.hidden = false; pay.showModal(); composer.hidden = true; }, 400);
+      </script>`;
+    await withSliderPage(latePaymentFixture, async (page) => {
+      const paymentStart = Date.now();
+      await enterChatGptCodexMode(page);
+      assert.ok(Date.now() - paymentStart < 5_000, "late Not now payment dialog must dismiss fast");
+      assert.equal(await codexWebComposer(page).count(), 1);
+      assert.equal(await page.locator("body").getAttribute("data-billing-clicked"), null);
+    });
+  }
+);

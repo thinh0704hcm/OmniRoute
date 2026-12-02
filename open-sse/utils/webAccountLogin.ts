@@ -26,6 +26,7 @@ const CHATGPT_ORIGIN = "https://chatgpt.com";
 const GEMINI_ORIGIN = "https://gemini.google.com";
 const OPENAI_LOGIN_ORIGIN = "https://auth.openai.com";
 const GOOGLE_LOGIN_ORIGIN = "https://accounts.google.com";
+const GOOGLE_TRANSIT_ORIGIN = /^https:\/\/(?:accounts\.youtube\.com|(?:www|gds)\.google\.com)$/i;
 const GEMINI_URL = `${GEMINI_ORIGIN}/app`;
 const GEMINI_SIGN_IN = [
   'a[href^="https://accounts.google.com/ServiceLogin" i]',
@@ -299,12 +300,14 @@ export async function signInWebAccountPage(
   let submittedAt = 0;
   let entryRetries = 0;
   let paymentDismissedAt = 0;
+  let transitSince = 0;
   const fields = new Set<string>();
   while (Date.now() < deadline) {
     signal?.throwIfAborted();
     const url = URL.parse(page.url());
     const origin = url?.origin;
     if (origin === (gemini ? GEMINI_ORIGIN : CHATGPT_ORIGIN)) {
+      transitSince = 0;
       if (
         !gemini &&
         paymentDismissedAt === 0 &&
@@ -373,6 +376,7 @@ export async function signInWebAccountPage(
         }
       }
     } else if (origin === loginOrigin) {
+      transitSince = 0;
       const path = url?.pathname ?? "";
       const pageText = await page.locator("body").innerText({ timeout: 2_000 });
       if (originOf(page) !== loginOrigin) continue;
@@ -401,9 +405,9 @@ export async function signInWebAccountPage(
       }
       if (
         gemini &&
-        /\/challenge\/dp(?:\/|$)/.test(path) &&
+        /\/challenge\/(?:dp|az)(?:\/|$)/.test(path) &&
         fields.has("password") &&
-        /check your (?:phone|android phone|iphone)|tap yes on|google sent (?:a )?notification/i.test(
+        /check your (?:phone|android(?: phone)?|iphone|ipad|pixel|samsung|device)|tap yes\b|open the (?:gmail|google|youtube) app|google sent (?:a )?notification/i.test(
           pageText
         )
       ) {
@@ -524,6 +528,13 @@ export async function signInWebAccountPage(
         }
       }
     } else if (origin && origin !== "null") {
+      if (gemini && GOOGLE_TRANSIT_ORIGIN.test(origin)) {
+        transitSince ||= Date.now();
+        if (Date.now() - transitSince < SUBMIT_SETTLE_MS) {
+          await wait(250, undefined, { signal });
+          continue;
+        }
+      }
       if (!gemini && origin === GOOGLE_LOGIN_ORIGIN) {
         stopAtChallenge(
           "ChatGPT requires Google SSO for this sign-in. Sign in with ChatGPT directly."

@@ -95,7 +95,9 @@ function paymentControls(page: Page) {
     .filter({ visible: true });
   const dismissPayment = visible(
     paymentDialog
-      .getByRole("button", { name: /^(?:close(?: dialog)?|dismiss)$/i })
+      .getByRole("button", {
+        name: /^(?:close(?: dialog| modal)?|dismiss|not now|later|maybe later|skip|×|✕|✖)$/i,
+      })
       .or(paymentDialog.locator('button[data-testid="close-button"]'))
   );
   return { paymentDialog, dismissPayment };
@@ -173,15 +175,23 @@ export async function enterChatGptCodexMode(page: Page): Promise<void> {
   let openedAt = 0;
   let selectedCodex = false;
   let dismissedPayment = false;
+  let paymentDismissAttempts = 0;
+  let paymentDismissedAt = 0;
   let retriedSidebarClick = false;
   const deadline = Date.now() + MODE_TIMEOUT;
   try {
     do {
       requireChatGptOrigin(page);
-      if (!dismissedPayment && (await paymentDialog.count()) > 0) {
+      if (
+        paymentDismissAttempts < 3 &&
+        Date.now() - paymentDismissedAt >= 2_000 &&
+        (await paymentDialog.count()) > 0
+      ) {
         stage = "dismiss-payment";
-        // Safely close via Close/Dismiss or Escape; never block or click billing controls.
+        // Safely close via Close/Dismiss/Not now or Escape; never block or click billing controls.
         await dismissChatGptPaymentDialogIfPresent(page);
+        paymentDismissAttempts += 1;
+        paymentDismissedAt = Date.now();
         dismissedPayment = true;
       }
       if ((await composer.count()) === 1) return;
@@ -560,8 +570,16 @@ async function effortControlChoices(
   }
 }
 
-function closeMenu(page: Page) {
-  return page.keyboard.press("Escape");
+async function closeMenu(page: Page) {
+  await page.keyboard.press("Escape").catch(() => {});
+  const end = Date.now() + 1_000;
+  while (Date.now() < end) {
+    const openCount = await visible(page.locator(MENU))
+      .count()
+      .catch(() => 0);
+    if (openCount === 0) return;
+    await wait(50);
+  }
 }
 
 export async function readChatGptCodexPicker(page: Page): Promise<CodexWebPickerModel[]> {

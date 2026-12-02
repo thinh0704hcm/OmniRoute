@@ -6,7 +6,14 @@ const SELECTED =
 
 export async function selectGeminiTaskMode(page: Page): Promise<Locator | undefined> {
   const task = page.locator?.(".gem-segmented-button").filter({ hasText: TASK_LABEL });
-  if (!task || (await task.count().catch(() => 0)) !== 1) return undefined;
+  if (!task) return undefined;
+  if ((await task.count().catch(() => 0)) === 0 && typeof task.first === "function") {
+    await task
+      .first()
+      .waitFor({ state: "visible", timeout: 5_000 })
+      .catch(() => {});
+  }
+  if ((await task.count().catch(() => 0)) !== 1) return undefined;
   const selected = task.and(page.locator(SELECTED));
   if (!(await selected.isVisible().catch(() => false))) {
     await task.click({ timeout: 5000 }).catch(() => {});
