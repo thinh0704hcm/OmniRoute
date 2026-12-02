@@ -14,7 +14,10 @@ import { isTestContext, resolveDataDir } from "@/lib/dataPaths";
 import { decrypt, encrypt, isEncryptionEnabled, looksEncrypted } from "@/lib/db/encryption";
 import { isGeminiTaskModeActive, selectGeminiTaskMode } from "../executors/gemini-web/taskMode.ts";
 import { CHATGPT_COMPOSER_SELECTOR } from "../vendor/codex-chatgpt-web/chatgpt-session.ts";
-import { readChatGptCodexPicker } from "../vendor/codex-chatgpt-web/codex-picker.ts";
+import {
+  dismissChatGptPaymentDialogIfPresent,
+  readChatGptCodexPicker,
+} from "../vendor/codex-chatgpt-web/codex-picker.ts";
 import { openManagedChatGptBrowser } from "../vendor/codex-chatgpt-web/browser-runtime.ts";
 import { decodeWebAccountCredentials, type WebAccountProvider } from "./webAccountCredentials.ts";
 import { webAccountTotp, WEB_ACCOUNT_TOTP_PERIOD_MS } from "./webAccountTotp.ts";
@@ -295,17 +298,34 @@ export async function signInWebAccountPage(
   let unknownSince = 0;
   let submittedAt = 0;
   let entryRetries = 0;
+  let paymentDismissedAt = 0;
   const fields = new Set<string>();
   while (Date.now() < deadline) {
     signal?.throwIfAborted();
     const url = URL.parse(page.url());
     const origin = url?.origin;
     if (origin === (gemini ? GEMINI_ORIGIN : CHATGPT_ORIGIN)) {
+      if (
+        !gemini &&
+        paymentDismissedAt === 0 &&
+        (await dismissChatGptPaymentDialogIfPresent(page))
+      ) {
+        paymentDismissedAt = Date.now();
+        await wait(250, undefined, { signal });
+      }
       if (await loginCookiePresent(page.context(), provider)) {
         const composer = visible(
           page.locator(gemini ? '.ql-editor[contenteditable="true"]' : CHATGPT_COMPOSER_SELECTOR)
         );
         if (await composer.count()) return;
+        if (
+          !gemini &&
+          paymentDismissedAt > 0 &&
+          !/\/(?:auth\/)?(?:login|log-in|signup)(?:\/|$)/i.test(url?.pathname ?? "") &&
+          Date.now() - paymentDismissedAt >= 2_000
+        ) {
+          return;
+        }
       }
       if (!gemini && fields.has("account") && !fields.has("password")) {
         // ChatGPT can refuse the email step with a generic message and keep the same page.

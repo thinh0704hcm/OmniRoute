@@ -14,7 +14,8 @@ const PICKER_TRIGGER = [
 ].join(", ");
 const MENU =
   '[role="menu"], [role="listbox"], [data-testid="composer-intelligence-picker-content"]';
-const ROW = '[role="menuitemradio"], [role="option"], [role="radio"], [role="menuitem"]';
+const ROW =
+  '[role="menuitemradio"], [role="option"], [role="radio"], [role="menuitem"]:not(:has([role="slider"], [role="status"]))';
 const MODEL_VIEW_TOGGLE = '[data-model-picker-view-toggle="true"]:not([aria-hidden="true"])';
 const CONTROL_TIMEOUT = 8_000;
 const ACTIVATE_CLICK_TIMEOUT = 3_000;
@@ -61,6 +62,9 @@ export function codexWebComposer(page: Page): Locator {
 const MODE_TIMEOUT = 25_000;
 const MENU_RETRY = 3_000;
 const PAYMENT_DIALOG_ERROR = "Close the Review payment method dialog in ChatGPT and try again.";
+const PAYMENT_HEADING_RE = /review(?: your)? payment method|update(?: your)? payment method/i;
+const PAYMENT_WALL_BUTTON_RE =
+  /^(?:pay now|update payment(?: method)?|review payment(?: method)?|manage billing|add new)$/i;
 const MODE_FAILURE_MESSAGES = {
   sidebar: "ChatGPT did not expose the sidebar menu for Codex mode.",
   "sidebar-trigger": "ChatGPT could not open the sidebar menu for Codex mode.",
@@ -71,19 +75,45 @@ const MODE_FAILURE_MESSAGES = {
   "dismiss-payment": PAYMENT_DIALOG_ERROR,
 };
 
-/** The failed-renewal prompt can open at any time. Only its close button is ever used. */
+/** The failed-renewal prompt can open at any time. Only its close button or Escape is ever used. */
 function paymentControls(page: Page) {
-  const paymentDialog = visible(
-    page.getByRole("dialog", { name: /^review payment method$/i }).or(
-      page.getByRole("dialog").filter({
-        has: page.getByRole("heading", { name: /^review payment method$/i }),
+  const dialogs = visible(page.locator('dialog[open], [role="dialog"], [role="alertdialog"]'));
+  const billingButton = visible(page.getByRole("button", { name: PAYMENT_WALL_BUTTON_RE }));
+  const paymentDialog = page
+    .getByRole("dialog", { name: PAYMENT_HEADING_RE })
+    .or(page.getByRole("alertdialog", { name: PAYMENT_HEADING_RE }))
+    .or(
+      dialogs.filter({
+        has: visible(
+          page.locator('h1, h2, h3, [role="heading"]').filter({ hasText: PAYMENT_HEADING_RE })
+        ),
       })
     )
-  );
+    .or(
+      dialogs.filter({ hasText: /review(?: your)? payment method/i }).filter({ has: billingButton })
+    )
+    .filter({ visible: true });
   const dismissPayment = visible(
-    paymentDialog.getByRole("button", { name: /^(?:close(?: dialog)?|dismiss)$/i })
+    paymentDialog
+      .getByRole("button", { name: /^(?:close(?: dialog)?|dismiss)$/i })
+      .or(paymentDialog.locator('button[data-testid="close-button"]'))
   );
   return { paymentDialog, dismissPayment };
+}
+
+export async function dismissChatGptPaymentDialogIfPresent(page: Page): Promise<boolean> {
+  if (typeof page.getByRole !== "function") return false;
+  const { paymentDialog, dismissPayment } = paymentControls(page);
+  if ((await paymentDialog.count()) === 0) return false;
+  if ((await dismissPayment.count()) >= 1) {
+    await dismissPayment
+      .first()
+      .click({ timeout: ACTIVATE_CLICK_TIMEOUT })
+      .catch(() => {});
+  } else {
+    await page.keyboard.press("Escape").catch(() => {});
+  }
+  return true;
 }
 
 const watchedPages = new WeakSet<Page>();
@@ -93,7 +123,10 @@ async function watchPaymentDialog(page: Page) {
   watchedPages.add(page);
   const { dismissPayment } = paymentControls(page);
   await page.addLocatorHandler(dismissPayment, async () => {
-    await dismissPayment.click({ timeout: CONTROL_TIMEOUT }).catch(() => {});
+    await dismissPayment
+      .first()
+      .click({ timeout: CONTROL_TIMEOUT })
+      .catch(() => {});
   });
 }
 
@@ -102,10 +135,7 @@ async function retryPickerStep<T>(page: Page, step: () => Promise<T>): Promise<T
   try {
     return await step();
   } catch {
-    const { dismissPayment } = paymentControls(page);
-    if ((await dismissPayment.count()) === 1) {
-      await dismissPayment.click({ timeout: CONTROL_TIMEOUT }).catch(() => {});
-    }
+    await dismissChatGptPaymentDialogIfPresent(page);
     await closeMenu(page);
     return step();
   }
@@ -135,7 +165,7 @@ export async function enterChatGptCodexMode(page: Page): Promise<void> {
       'nav [class~="group/nav-list"] > button:nth-child(5):is([aria-haspopup="menu"], [aria-haspopup="true"]):has(> span > svg)'
     )
   );
-  const { paymentDialog, dismissPayment } = paymentControls(page);
+  const { paymentDialog } = paymentControls(page);
   await watchPaymentDialog(page);
 
   let stage: keyof typeof MODE_FAILURE_MESSAGES = "sidebar";
@@ -148,17 +178,14 @@ export async function enterChatGptCodexMode(page: Page): Promise<void> {
   try {
     do {
       requireChatGptOrigin(page);
-      if (!dismissedPayment && (await dismissPayment.count()) === 1) {
+      if (!dismissedPayment && (await paymentDialog.count()) > 0) {
         stage = "dismiss-payment";
-        // The page handler may close it first, which leaves this click nothing to hit.
-        await dismissPayment.click({ timeout: ACTIVATE_CLICK_TIMEOUT }).catch(() => {});
+        // Safely close via Close/Dismiss or Escape; never block or click billing controls.
+        await dismissChatGptPaymentDialogIfPresent(page);
         dismissedPayment = true;
       }
-      const paymentOpen = (await paymentDialog.count()) > 0;
-      if (!paymentOpen && (await composer.count()) === 1) return;
-      if (paymentOpen) {
-        stage = "payment-dialog";
-      } else if (!selectedCodex && (await item.count()) === 1) {
+      if ((await composer.count()) === 1) return;
+      if (!selectedCodex && (await item.count()) === 1) {
         stage = "codex-select";
         await item.click({ timeout: CONTROL_TIMEOUT });
         selectedCodex = true;
@@ -369,18 +396,52 @@ const EFFORT_STEP_TIMEOUT = 2_000;
 
 type EffortControl = { menu: Locator; control: Locator; keyTarget: Locator; native: boolean };
 
+async function readVisibleModels(
+  menu: Locator
+): Promise<Array<{ id: string; name: string; checked: boolean }>> {
+  const seen = new Set<string>();
+  const models: Array<{ id: string; name: string; checked: boolean }> = [];
+  for (const row of await rows(menu)) {
+    const id = codexWebModelId(row.label);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id, name: row.label.split("\n", 1)[0], checked: row.checked });
+  }
+  return models;
+}
+
+async function hasVisibleEffortControl(menu: Locator): Promise<boolean> {
+  if ((await visible(menu.locator('[role="slider"]')).count()) > 0) return true;
+  if ((await visible(menu.locator('[role="menuitem"]:has([role="status"])')).count()) > 0) {
+    return true;
+  }
+  return (await rows(menu)).some(({ label }) => Boolean(effortOf(label)));
+}
+
 async function locateEffortControl(
   page: Page,
   trigger: Locator
 ): Promise<EffortControl | undefined> {
   const menu = await menuFor(page, trigger);
-  const slider = visible(menu.locator('[role="slider"]'));
-  const native = (await slider.count()) === 1;
-  const control = native ? slider : visible(menu.locator('[role="menuitem"]:has([role="status"])'));
-  if ((await control.count()) !== 1) return undefined;
-  // ChatGPT nests an ARIA-only slider inside a focusable menu row that owns the arrow keys.
-  const row = native ? control.locator("xpath=ancestor::*[@role='menuitem'][1]") : control;
-  return { menu, control, native, keyTarget: (await row.count()) === 1 ? row : control };
+  const findControl = async () => {
+    const slider = visible(menu.locator('[role="slider"]'));
+    const native = (await slider.count()) === 1;
+    const control = native
+      ? slider
+      : visible(menu.locator('[role="menuitem"]:has([role="status"])'));
+    if ((await control.count()) !== 1) return undefined;
+    // ChatGPT nests an ARIA-only slider inside a focusable menu row that owns the arrow keys.
+    const row = native ? control.locator("xpath=ancestor::*[@role='menuitem'][1]") : control;
+    return { menu, control, native, keyTarget: (await row.count()) === 1 ? row : control };
+  };
+  const found = await findControl();
+  if (found) return found;
+  const toggle = visible(menu.locator(MODEL_VIEW_TOGGLE));
+  if ((await toggle.count()) === 1) {
+    await toggle.click({ timeout: CONTROL_TIMEOUT });
+    return findControl();
+  }
+  return undefined;
 }
 
 async function effortPosition({ control, native }: EffortControl) {
@@ -459,20 +520,38 @@ async function effortControlChoices(
     if (!found.some((option) => option.effort === effort)) found.push({ effort, checked });
     return false;
   };
+  const maxSteps = Math.max(1, initial.max - initial.min);
+  const initialEffort = await effortLabel(ctx);
+  const preferredOrder =
+    selectedEffort &&
+    initialEffort &&
+    EFFORT_ORDER.indexOf(selectedEffort) < EFFORT_ORDER.indexOf(initialEffort)
+      ? ([-1, 1] as const)
+      : ([1, -1] as const);
   try {
     if (await record(true)) return found;
-    for (const direction of [1, -1] as const) {
-      while (direction > 0 ? value < initial.max : value > initial.min) {
-        if ((await step(direction)) === undefined) break;
-        if (await record(value === initial.value)) return found;
+    for (const direction of preferredOrder) {
+      const seen = new Set<number>([value]);
+      for (
+        let steps = 0;
+        steps < maxSteps && (direction > 0 ? value < initial.max : value > initial.min);
+        steps += 1
+      ) {
+        const next = await step(direction);
+        if (next === undefined) break;
+        if (await record(next === initial.value)) return found;
+        if (seen.has(next)) break;
+        seen.add(next);
       }
     }
     return found.sort((a, b) => EFFORT_ORDER.indexOf(a.effort) - EFFORT_ORDER.indexOf(b.effort));
   } finally {
     if (!matched) {
       try {
-        while (value !== initial.value) {
-          if ((await step(value < initial.value ? 1 : -1)) === undefined) break;
+        for (let steps = 0; steps < maxSteps && value !== initial.value; steps += 1) {
+          const prevDist = Math.abs(value - initial.value);
+          const next = await step(value < initial.value ? 1 : -1);
+          if (next === undefined || Math.abs(next - initial.value) >= prevDist) break;
         }
       } catch {
         // Restoring the account's default effort is best effort; the menu is closed next.
@@ -491,30 +570,51 @@ export async function readChatGptCodexPicker(page: Page): Promise<CodexWebPicker
 }
 
 async function readPickerModels(page: Page): Promise<CodexWebPickerModel[]> {
-  const choices = await modelRows(page);
-  const initial = choices.find(({ checked }) => checked)?.id;
-  const ids = [...new Set(choices.map(({ id }) => id))];
-  await closeMenu(page);
-  const models: CodexWebPickerModel[] = [];
+  const trigger = await modelTrigger(page);
+  let menu = await menuFor(page, trigger);
+  let discoveredModels: Array<{ id: string; name: string; checked: boolean }> = [];
+  let options: Array<{ effort: CodexWebEffort; checked: boolean }> = [];
   try {
-    for (const id of ids) {
-      const name = await selectModel(page, id);
-      try {
-        const options = await effortChoices(page);
-        const efforts = [...new Set(options.map(({ effort }) => effort))];
-        const defaultEffort = options.find(({ checked }) => checked)?.effort;
-        models.push({ id, name, efforts, ...(defaultEffort ? { defaultEffort } : {}) });
-      } finally {
-        await closeMenu(page);
+    await firstVisible(async () => {
+      if ((await readVisibleModels(menu)).length > 0) return true;
+      if (await hasVisibleEffortControl(menu)) return true;
+      if ((await visible(menu.locator(MODEL_VIEW_TOGGLE)).count()) > 0) return true;
+      return undefined;
+    }, "The Codex model picker did not expose recognizable models.");
+    discoveredModels = await readVisibleModels(menu);
+    if (discoveredModels.length === 0) {
+      // Live unified picker opens on the effort view first: read efforts once, then toggle once to models.
+      if (await hasVisibleEffortControl(menu)) {
+        options = await effortChoices(page);
       }
+      menu = await menuFor(page, trigger);
+      discoveredModels = await readVisibleModels(menu);
+      if (discoveredModels.length === 0) {
+        const toggle = visible(menu.locator(MODEL_VIEW_TOGGLE));
+        if ((await toggle.count()) === 1) await toggle.click({ timeout: CONTROL_TIMEOUT });
+        discoveredModels = await firstVisible(async () => {
+          const found = await readVisibleModels(menu);
+          return found.length ? found : undefined;
+        }, "The Codex model picker did not expose recognizable models.");
+      }
+    } else if (await hasVisibleEffortControl(menu)) {
+      options = await effortChoices(page);
+    } else {
+      const explicit = visible(page.getByRole("button", { name: /^(?:reasoning )?effort\b/i }));
+      if ((await explicit.count()) === 1) await closeMenu(page);
+      options = await effortChoices(page);
     }
-    return models;
   } finally {
-    if (initial) {
-      await selectModel(page, initial).catch(() => {});
-      await closeMenu(page).catch(() => {});
-    }
+    await closeMenu(page).catch(() => {});
   }
+  const efforts = [...new Set(options.map(({ effort }) => effort))];
+  const defaultEffort = options.find(({ checked }) => checked)?.effort;
+  return discoveredModels.map(({ id, name }) => ({
+    id,
+    name,
+    efforts,
+    ...(defaultEffort ? { defaultEffort } : {}),
+  }));
 }
 
 export async function selectChatGptCodexPicker(
@@ -531,14 +631,29 @@ async function applyPickerSelection(
 ): Promise<void> {
   try {
     await selectModel(page, selection.modelId);
-    // Read back the applied model from the same trigger or the selected radio.
+    // Read back the applied model from the trigger first, falling back once to the open menu.
     const trigger = await modelTrigger(page);
-    await firstVisible(async () => {
+    const confirmEnd = Date.now() + 1_500;
+    let confirmedByTrigger = false;
+    while (Date.now() < confirmEnd) {
       const label = (await trigger.innerText({ timeout: CONTROL_TIMEOUT })).trim();
-      if (codexWebModelId(label) === selection.modelId) return true;
-      const selected = (await modelRows(page)).find(({ checked }) => checked);
-      return selected?.id === selection.modelId ? true : undefined;
-    }, "ChatGPT did not confirm the selected Codex model.");
+      if (codexWebModelId(label) === selection.modelId) {
+        confirmedByTrigger = true;
+        break;
+      }
+      await wait(100);
+    }
+    if (!confirmedByTrigger) {
+      const menu = await menuFor(page, trigger);
+      if (!(await readVisibleModels(menu)).length) {
+        const toggle = visible(menu.locator(MODEL_VIEW_TOGGLE));
+        if ((await toggle.count()) === 1) await toggle.click({ timeout: CONTROL_TIMEOUT });
+      }
+      await firstVisible(async () => {
+        const selected = (await readVisibleModels(menu)).find(({ checked }) => checked);
+        return selected?.id === selection.modelId ? true : undefined;
+      }, "ChatGPT did not confirm the selected Codex model.");
+    }
     await closeMenu(page);
     if (!selection.effort) return;
     const notes: string[] = [];

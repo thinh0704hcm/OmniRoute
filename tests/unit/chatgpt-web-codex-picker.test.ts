@@ -197,6 +197,46 @@ test(
 );
 
 test(
+  "Codex mode ignores a non-dismissible Review payment method dialog when composer is available and never clicks billing controls",
+  {
+    skip: !chromiumPath && "Chromium is unavailable",
+    timeout: 20_000,
+  },
+  async () => {
+    const browser = await openManagedChatGptBrowser({
+      chromeExecutablePath: chromiumPath,
+      headed: false,
+    });
+    try {
+      const page = await browser.newPage();
+      await page.route("https://chatgpt.com/", (route) =>
+        route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html>
+          <dialog open>
+            <h2>Review payment method</h2>
+            <button onclick="document.body.dataset.paymentClicked = 'true'">Pay now</button>
+            <button onclick="document.body.dataset.paymentClicked = 'true'">Add new</button>
+          </dialog>
+          <div contenteditable="true" data-codex-composer="true">Ready</div>`,
+        })
+      );
+      await page.goto("https://chatgpt.com/");
+      const started = Date.now();
+      await enterChatGptCodexMode(page);
+      assert.ok(
+        Date.now() - started < 5_000,
+        "non-blocking payment dialog must not delay Codex mode"
+      );
+      assert.equal(await codexWebComposer(page).count(), 1);
+      assert.equal(await page.locator("body").getAttribute("data-payment-clicked"), null);
+    } finally {
+      await browser.close();
+    }
+  }
+);
+
+test(
   "Codex mode distinguishes a missing sidebar entry from a missing composer",
   { skip: !chromiumPath && "Chromium is unavailable", timeout: 40_000 },
   async (t) => {
@@ -362,7 +402,7 @@ test(
         models.map(({ id, efforts }) => [id, efforts]),
         [
           ["gpt-6.2-sol", ["medium", "high"]],
-          ["gpt-6.2-astra", ["high", "xhigh"]],
+          ["gpt-6.2-astra", ["medium", "high"]],
         ]
       );
       assert.equal(await codexWebComposer(page).count(), 1);
@@ -557,4 +597,204 @@ test(
         /does not expose (?:or confirm )?low/
       );
     })
+);
+
+test(
+  "Codex picker reads unified scrollable model list and effort slider once without clicking every model",
+  { skip: !chromiumPath && "Chromium is unavailable", timeout: 30_000 },
+  async () => {
+    const unifiedFixture = `<!doctype html>
+      <div contenteditable="true" role="textbox" data-codex-composer="true" aria-label="Do anything" style="min-height: 20px"></div>
+      <button id="model" data-codex-intelligence-trigger="true" aria-haspopup="menu" aria-controls="models" aria-expanded="false" onclick="toggleMenu()">
+        <span class="ModelPickerTriggerModelGroup-fixture">GPT-6.2 Sol</span>
+      </button>
+      <div id="models" role="menu" data-testid="composer-intelligence-picker-content" hidden style="max-height:140px;overflow-y:auto;position:relative">
+        <div id="effortView">
+          <div role="menuitem" tabindex="-1" aria-label="Intelligence" data-reasoning-slider="true" id="row" style="min-height:20px">
+            <div role="slider" id="slider" aria-valuemin="0" aria-valuemax="3" aria-valuenow="1" style="min-height:10px"></div>
+            <span role="status" id="effortStatus"></span>
+          </div>
+          <button id="viewToggle" data-model-picker-view-toggle="true" onclick="switchToModels()">Models</button>
+        </div>
+        <div id="modelView" hidden>
+          <button role="menuitemradio" aria-checked="true" onclick="pickModel(this)">GPT-6.2 Sol</button>
+          <button role="menuitemradio" aria-checked="false" onclick="pickModel(this)">GPT-6.2 Astra</button>
+          <button role="menuitemradio" aria-checked="false" onclick="pickModel(this)">GPT-6.2 Luna</button>
+          <button role="menuitemradio" aria-checked="false" onclick="pickModel(this)">GPT-6.1 Sol</button>
+          <button role="menuitemradio" aria-checked="false" onclick="pickModel(this)">GPT-6 Sol</button>
+          <button role="menuitemradio" aria-checked="false" onclick="pickModel(this)">GPT-5.6 Sol</button>
+          <button role="menuitemradio" disabled>GPT-6.2 Terra</button>
+        </div>
+      </div>
+      <div style="position:fixed;bottom:0;left:0;right:0;height:40px;z-index:20">Composer footer</div>
+      <script>
+        document.body.dataset.modelClicks = "0";
+        document.body.dataset.toggleClicks = "0";
+        document.body.dataset.sliderMoves = "0";
+        const labels = ["Light", "Standard", "Extended", "Max"];
+        function updateSlider(value) {
+          slider.setAttribute("aria-valuenow", String(value));
+          effortStatus.textContent = "GPT-6.2 Sol " + labels[value] + ", " + (value + 1) + " of 4.";
+        }
+        updateSlider(1);
+        function toggleMenu() {
+          models.hidden = !models.hidden;
+          model.setAttribute("aria-expanded", String(!models.hidden));
+          if (!models.hidden) {
+            effortView.hidden = false;
+            modelView.hidden = true;
+          }
+        }
+        function closeMenu() {
+          models.hidden = true;
+          model.setAttribute("aria-expanded", "false");
+        }
+        function switchToModels() {
+          document.body.dataset.toggleClicks = String(Number(document.body.dataset.toggleClicks) + 1);
+          effortView.hidden = true;
+          modelView.hidden = false;
+        }
+        function pickModel(button) {
+          document.body.dataset.modelClicks = String(Number(document.body.dataset.modelClicks) + 1);
+          model.firstElementChild.textContent = button.textContent;
+          for (const row of modelView.children) row.setAttribute("aria-checked", String(row === button));
+          closeMenu();
+        }
+        row.addEventListener("keydown", (event) => {
+          if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+          document.body.dataset.sliderMoves = String(Number(document.body.dataset.sliderMoves) + 1);
+          const previous = Number(slider.getAttribute("aria-valuenow"));
+          const next = previous + (event.key === "ArrowRight" ? 1 : -1);
+          if (next < 1) return closeMenu();
+          updateSlider(Math.min(3, Math.max(1, next)));
+        });
+        document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenu(); });
+      </script>`;
+    const started = Date.now();
+    await withSliderPage(unifiedFixture, async (page) => {
+      const models = await readChatGptCodexPicker(page);
+      assert.ok(Date.now() - started < 10_000, "single-pass picker read should finish quickly");
+      assert.deepEqual(
+        models.map(({ id, efforts, defaultEffort }) => [id, efforts, defaultEffort]),
+        [
+          ["gpt-6.2-sol", ["medium", "high", "max"], "medium"],
+          ["gpt-6.2-astra", ["medium", "high", "max"], "medium"],
+          ["gpt-6.2-luna", ["medium", "high", "max"], "medium"],
+          ["gpt-6.1-sol", ["medium", "high", "max"], "medium"],
+          ["gpt-6-sol", ["medium", "high", "max"], "medium"],
+          ["gpt-5.6-sol", ["medium", "high", "max"], "medium"],
+        ]
+      );
+      const counters = await page.evaluate(() => ({
+        modelClicks: Number(document.body.dataset.modelClicks),
+        toggleClicks: Number(document.body.dataset.toggleClicks),
+        sliderNow: document.querySelector("#slider")?.getAttribute("aria-valuenow"),
+        expanded: document.querySelector("#model")?.getAttribute("aria-expanded"),
+      }));
+      assert.equal(counters.modelClicks, 0, "readChatGptCodexPicker must not click through models");
+      assert.ok(counters.toggleClicks <= 1, "view toggle should be clicked at most once");
+      assert.equal(counters.sliderNow, "1");
+      assert.equal(counters.expanded, "false");
+    });
+  }
+);
+
+test(
+  "Codex picker selects slider effort in direct order and bounds restore on non-monotonic sliders",
+  { skip: !chromiumPath && "Chromium is unavailable", timeout: 30_000 },
+  async () => {
+    const directionalFixture = `<!doctype html>
+      <div contenteditable="true" role="textbox" data-codex-composer="true" style="min-height:20px"></div>
+      <button id="model" data-codex-intelligence-trigger="true" aria-haspopup="menu" aria-controls="models" aria-expanded="false" onclick="toggle()">
+        <span class="ModelPickerTriggerModelGroup-fixture">GPT-6.2 Astra</span>
+      </button>
+      <div id="models" role="menu" hidden>
+        <button role="menuitemradio" aria-checked="true" onclick="closeMenu()">GPT-6.2 Astra</button>
+        <div role="menuitem" tabindex="-1" aria-label="Intelligence" data-reasoning-slider="true" id="row" style="min-height:20px">
+          <div role="slider" id="slider" aria-valuemin="0" aria-valuemax="3" aria-valuenow="2" style="min-height:10px"></div>
+          <span role="status" id="effortStatus"></span>
+        </div>
+      </div>
+      <script>
+        document.body.dataset.arrowsLeft = "0";
+        document.body.dataset.arrowsRight = "0";
+        const labels = ["Light", "Standard", "Extended", "Max"];
+        function update(value) {
+          slider.setAttribute("aria-valuenow", String(value));
+          effortStatus.textContent = "GPT-6.2 Astra " + labels[value] + ", " + (value + 1) + " of 4.";
+        }
+        update(2);
+        function toggle() {
+          models.hidden = !models.hidden;
+          model.setAttribute("aria-expanded", String(!models.hidden));
+        }
+        function closeMenu() { models.hidden = true; model.setAttribute("aria-expanded", "false"); }
+        row.addEventListener("keydown", (event) => {
+          if (event.key === "ArrowLeft") document.body.dataset.arrowsLeft = String(Number(document.body.dataset.arrowsLeft) + 1);
+          if (event.key === "ArrowRight") document.body.dataset.arrowsRight = String(Number(document.body.dataset.arrowsRight) + 1);
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          const previous = Number(slider.getAttribute("aria-valuenow"));
+          const next = previous + (event.key === "ArrowRight" ? 1 : -1);
+          // Ceiling gated at 2, so ArrowRight is ignored.
+          update(Math.min(2, Math.max(0, next)));
+        });
+        document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenu(); });
+      </script>`;
+    await withSliderPage(directionalFixture, async (page) => {
+      await selectChatGptCodexPicker(page, { modelId: "gpt-6.2-astra", effort: "medium" });
+      const result = await page.evaluate(() => ({
+        now: document.querySelector("#slider")?.getAttribute("aria-valuenow"),
+        arrows: {
+          left: Number(document.body.dataset.arrowsLeft),
+          right: Number(document.body.dataset.arrowsRight),
+        },
+      }));
+      assert.equal(result.now, "1");
+      assert.deepEqual(result.arrows, { left: 1, right: 0 });
+    });
+
+    const jumpingSliderFixture = `<!doctype html>
+      <div contenteditable="true" role="textbox" data-codex-composer="true" style="min-height:20px"></div>
+      <button id="model" data-codex-intelligence-trigger="true" aria-haspopup="menu" aria-controls="models" aria-expanded="false" onclick="toggle()">
+        <span class="ModelPickerTriggerModelGroup-fixture">GPT-6.2 Astra</span>
+      </button>
+      <div id="models" role="menu" hidden>
+        <button role="menuitemradio" aria-checked="true" onclick="closeMenu()">GPT-6.2 Astra</button>
+        <div role="menuitem" tabindex="-1" aria-label="Intelligence" data-reasoning-slider="true" id="row" style="min-height:20px">
+          <div role="slider" id="slider" aria-valuemin="0" aria-valuemax="3" aria-valuenow="1" style="min-height:10px"></div>
+          <span role="status" id="effortStatus"></span>
+        </div>
+      </div>
+      <script>
+        document.body.dataset.keyCount = "0";
+        const labels = ["Light", "Standard", "Extended", "Max"];
+        function update(value) {
+          slider.setAttribute("aria-valuenow", String(value));
+          effortStatus.textContent = "GPT-6.2 Astra " + labels[value] + ", " + (value + 1) + " of 4.";
+        }
+        update(1);
+        function toggle() {
+          models.hidden = !models.hidden;
+          model.setAttribute("aria-expanded", String(!models.hidden));
+        }
+        function closeMenu() { models.hidden = true; model.setAttribute("aria-expanded", "false"); }
+        row.addEventListener("keydown", (event) => {
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          document.body.dataset.keyCount = String(Number(document.body.dataset.keyCount) + 1);
+          const previous = Number(slider.getAttribute("aria-valuenow"));
+          // Deliberately skips over initial value 1 (1 -> 3 -> 0 -> 3 -> 0) to test bounded restore.
+          if (event.key === "ArrowRight") update(previous === 1 ? 3 : previous === 0 ? 3 : 3);
+          else update(previous === 3 ? 0 : 0);
+        });
+        document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenu(); });
+      </script>`;
+    const started = Date.now();
+    await withSliderPage(jumpingSliderFixture, async (page) => {
+      const models = await readChatGptCodexPicker(page);
+      assert.ok(Date.now() - started < 10_000, "bounded restore must not loop on jumping slider");
+      assert.equal(models[0]?.id, "gpt-6.2-astra");
+      const keyCount = Number(await page.evaluate(() => document.body.dataset.keyCount));
+      assert.ok(keyCount <= 10, `expected bounded keyCount, got ${keyCount}`);
+    });
+  }
 );

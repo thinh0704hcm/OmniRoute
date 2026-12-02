@@ -231,3 +231,103 @@ test("a Codex picker read failure after sign-in surfaces its cause without expir
   assert.match(error.message, /^Signed in, but the ChatGPT Codex model picker could not be read: /);
   assert.match(error.message, /from 2 to 1 of 1-3/);
 });
+
+test(
+  "ChatGPT account sign-in dismisses or ignores non-blocking Review payment method prompts without clicking billing controls",
+  { skip: !executablePath && "Patchright Chromium is unavailable", timeout: 60_000 },
+  async (t) => {
+    for (const scenario of [
+      "dismissible-dialog",
+      "persistent-with-composer",
+      "escape-dismissible-alertdialog",
+      "persistent-without-composer",
+    ] as const) {
+      await t.test(scenario, async () => {
+        const browser = await chromium.launch({ executablePath, headless: true });
+        try {
+          const context = await browser.newContext();
+          let billingClicks = 0;
+          await context.exposeFunction("recordBillingClick", () => {
+            billingClicks += 1;
+          });
+          await context.route("**/*", async (route) => {
+            const url = new URL(route.request().url());
+            const html = (body: string) => route.fulfill({ contentType: "text/html", body });
+            if (url.origin === chatgpt && url.pathname === "/auth/login") {
+              return html(form('<input type="email" name="email">', `${auth}/log-in/password`));
+            }
+            if (url.origin === chatgpt && url.pathname === "/api/auth/callback/openai") {
+              return html(`<!doctype html><script>
+                document.cookie = "__Secure-next-auth.session-token=fixture; path=/; Secure";
+                location.replace("/");
+              </script>`);
+            }
+            if (url.origin === chatgpt) {
+              const body =
+                scenario === "dismissible-dialog"
+                  ? `<dialog open>
+                      <h2>Review payment method</h2>
+                      <button onclick="window.recordBillingClick()">Pay now</button>
+                      <button onclick="window.recordBillingClick()">Add new</button>
+                      <button onclick="this.closest('dialog').close(); document.querySelector('#prompt-textarea').hidden = false;">Close dialog</button>
+                    </dialog>
+                    <div id="prompt-textarea" contenteditable="true" hidden></div>`
+                  : scenario === "persistent-with-composer"
+                    ? `<dialog open>
+                        <h2>Review payment method</h2>
+                        <button onclick="window.recordBillingClick()">Pay now</button>
+                        <button onclick="window.recordBillingClick()">Add new</button>
+                      </dialog>
+                      <div id="prompt-textarea" contenteditable="true"></div>`
+                    : scenario === "escape-dismissible-alertdialog"
+                      ? `<div role="alertdialog">
+                          <h1>Review your payment method</h1>
+                          <button onclick="window.recordBillingClick()">Pay now</button>
+                        </div>
+                        <div id="prompt-textarea" contenteditable="true" hidden></div>
+                        <script>
+                          document.addEventListener("keydown", (event) => {
+                            if (event.key === "Escape") {
+                              document.querySelector('[role="alertdialog"]').hidden = true;
+                              document.querySelector("#prompt-textarea").hidden = false;
+                            }
+                          });
+                        </script>`
+                      : `<dialog open>
+                          <h2>Review payment method</h2>
+                          <button onclick="window.recordBillingClick()">Pay now</button>
+                          <button onclick="window.recordBillingClick()">Add new</button>
+                        </dialog>`;
+              return html(`<!doctype html>${body}`);
+            }
+            if (url.origin === auth && url.pathname === "/log-in/password") {
+              return html(form('<input type="password" name="password">', "/done"));
+            }
+            if (url.origin === auth && url.pathname === "/done") {
+              return html(`<!doctype html><script>
+                location.replace("${chatgpt}/api/auth/callback/openai");
+              </script>`);
+            }
+            return route.abort();
+          });
+          const page = await context.newPage();
+          const started = Date.now();
+          await signInWebAccountPage(
+            page,
+            "chatgpt-web-codex",
+            credential,
+            AbortSignal.timeout(15_000)
+          );
+          assert.ok(
+            Date.now() - started < 10_000,
+            "non-blocking payment prompt should finish fast"
+          );
+          assert.equal(new URL(page.url()).origin, chatgpt);
+          assert.equal(billingClicks, 0, "must never click any billing buttons during sign-in");
+        } finally {
+          await browser.close();
+        }
+      });
+    }
+  }
+);
