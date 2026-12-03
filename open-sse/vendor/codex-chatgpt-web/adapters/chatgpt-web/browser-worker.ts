@@ -4149,7 +4149,7 @@ export class ChatGptBrowserWorker {
               }
             : undefined
         );
-      } else {
+      } else if (!useCodexMode) {
         assertChatGptWebInputWithinLimits(
           estimatedInputTokens,
           estimatedMessageTokens,

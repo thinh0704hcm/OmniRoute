@@ -242,6 +242,17 @@ export function resolveChatGptWebCodexPreviousResponse(
   return { body: next, ok: true };
 }
 
+function accountingReasoningFor(
+  effort: string | undefined,
+  solAvailable: boolean,
+  proAvailable: boolean
+): string {
+  if (!solAvailable) return effort === "medium" ? "medium" : "low";
+  if (proAvailable) return effort ?? "high";
+  if (effort === "low" || effort === "medium") return effort;
+  return "high";
+}
+
 function buildProviderConfig(
   input: ExecuteInput,
   parsed: CodexParsedRequest,
@@ -259,12 +270,11 @@ function buildProviderConfig(
     configuredString(data, "chromeExecutablePath")
   );
 
-  // The legacy compiler's transport ceilings remain conservative. The actual web
-  // model and effort are selected and read back independently on the browser turn.
-  const solAvailable = !route.modelId.endsWith("-luna");
+  const proAvailable = data.proAvailable === true;
+  const solAvailable = data.solAvailable === true || !route.modelId.endsWith("-luna");
   const accountingModel = solAvailable ? "gpt-5.6-sol" : "gpt-5.6-luna";
   parsed.modelId = accountingModel;
-  parsed.options.reasoning = "low";
+  parsed.options.reasoning = accountingReasoningFor(route.effort, solAvailable, proAvailable);
 
   return {
     adapter: "chatgpt-web",
@@ -287,7 +297,7 @@ function buildProviderConfig(
       conversationScope: JSON.stringify([paths.root, route.modelId, route.effort]),
       codexPickerSelection: { modelId: route.modelId, effort: route.effort },
       solAvailable,
-      proAvailable: false,
+      proAvailable,
       autoApproveToolCalls: false,
     },
   };
@@ -645,6 +655,15 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
         );
         if (quotaFailure?.type === "error") {
           return wrapped(chatGptWebCodexQuotaResponse(quotaFailure.message), expandedBody);
+        }
+        const clientFailure = collected.find(
+          (event) => event.type === "error" && event.status === 400
+        );
+        if (clientFailure?.type === "error") {
+          return wrapped(
+            errorResponse(400, clientFailure.message, clientFailure.code),
+            expandedBody
+          );
         }
         const response = buildResponseJSON(collected, input.model, {
           hideThinkingSummary: parsed.options.hideThinkingSummary,
