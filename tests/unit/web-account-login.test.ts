@@ -189,3 +189,109 @@ test("Codex Web renews a managed login before Send and never retries an activate
   assert.equal(calls, 3);
   assert.equal(launch.mock.callCount(), 2);
 });
+
+test("Codex Web borrows TOTP login before refreshing an empty codexWebModels catalog", async (t) => {
+  const { chromium } = await loadPatchright();
+  const executablePath = chromium.executablePath();
+  if (!executablePath) return t.skip("Patchright Chromium is unavailable");
+  const oldDisplay = process.env.DISPLAY;
+  process.env.DISPLAY = ":fixture";
+  const realLaunch = chromium.launch.bind(chromium);
+  const fixtureHtml = `<!doctype html>
+    <div id="prompt-textarea" contenteditable="true" style="min-height:20px">Chat</div>
+    <div id="app-shell-sidebar"><nav><div class="group/nav-list">
+      <a>1</a><a>2</a><a>3</a><a>4</a>
+      <button aria-haspopup="menu" aria-expanded="false" onclick="m.hidden=false;this.setAttribute('aria-expanded','true')"><span><svg></svg></span></button>
+    </div></nav></div>
+    <div id="m" role="menu" hidden><button id="a-builtin:codex" role="menuitem" onclick="m.hidden=true;c.hidden=false">Codex</button></div>
+    <div id="c" hidden>
+      <div contenteditable="true" data-codex-composer="true" style="min-height:20px"></div>
+      <button data-codex-intelligence-trigger="true" aria-haspopup="menu" aria-controls="pm" aria-expanded="false" onclick="pm.hidden=false;this.setAttribute('aria-expanded','true')">
+        <span class="ModelPickerTriggerModelGroup-f">GPT-6.2 Sol</span>
+      </button>
+      <div id="pm" role="menu" hidden>
+        <button role="menuitemradio" aria-checked="true">GPT-6.2 Sol</button>
+        <button role="menuitemradio" aria-checked="false">Low</button>
+      </div>
+    </div>`;
+  const launch = t.mock.method(chromium, "launch", async () => {
+    const browser = await realLaunch({ executablePath, headless: true });
+    const origNewContext = browser.newContext.bind(browser);
+    t.mock.method(browser, "newContext", async (opts) => {
+      const context = await origNewContext(opts);
+      await context.route("**/*", async (route) => {
+        const u = new URL(route.request().url());
+        if (u.origin === "https://chatgpt.com") {
+          await context.addCookies([
+            {
+              name: "__Secure-next-auth.session-token",
+              value: "fixture",
+              domain: "chatgpt.com",
+              path: "/",
+              httpOnly: true,
+              secure: true,
+              sameSite: "Lax",
+            },
+          ]);
+          if (u.pathname === "/auth/login") {
+            return route.fulfill({
+              contentType: "text/html",
+              body: `<!doctype html><div id="prompt-textarea" contenteditable="true">Ready</div><script>location.replace("https://chatgpt.com/");</script>`,
+            });
+          }
+          return route.fulfill({ contentType: "text/html", body: fixtureHtml });
+        }
+        return route.abort();
+      });
+      return context;
+    });
+    return browser;
+  });
+  t.after(async () => {
+    if (oldDisplay === undefined) delete process.env.DISPLAY;
+    else process.env.DISPLAY = oldDisplay;
+    await stopWebAccountSessions();
+    await stopChatGptWebCodexRuntime();
+  });
+  t.mock.method(ChatGptBrowserWorker.prototype, "run", async (turn) => {
+    turn.onTextDelta("catalog bootstrapped");
+    return "catalog bootstrapped";
+  });
+
+  const savedCreds: Array<{ providerSpecificData?: { codexWebModels?: unknown[] } }> = [];
+  const executor = new ChatGptWebCodexExecutor();
+  const res = await executor.execute({
+    model: "gpt-6.2-sol",
+    body: {
+      _nativeCodexPassthrough: true,
+      model: "gpt-6.2-sol",
+      input: [{ role: "user", content: "Say hi." }],
+      client_metadata: {
+        "x-codex-turn-metadata": JSON.stringify({ thread_id: "t-fresh", turn_id: "u-fresh" }),
+      },
+    },
+    clientHeaders: { originator: "codex_cli_rs" },
+    clientResponseFormat: FORMATS.OPENAI_RESPONSES,
+    credentials: {
+      connectionId: "fresh-codex-totp",
+      apiKey: credential,
+      providerSpecificData: {},
+    },
+    onCredentialsRefreshed: async (patch) => {
+      savedCreds.push(patch as { providerSpecificData?: { codexWebModels?: unknown[] } });
+    },
+    stream: false,
+  });
+  const response = res instanceof Response ? res : res.response;
+  assert.equal(response.status, 200);
+  const json = await response.json();
+  assert.equal(json.status, "completed");
+  assert.ok(launch.mock.callCount() >= 1);
+  assert.ok(
+    savedCreds.some(
+      (p) =>
+        Array.isArray(p?.providerSpecificData?.codexWebModels) &&
+        p.providerSpecificData.codexWebModels.length === 1
+    )
+  );
+});

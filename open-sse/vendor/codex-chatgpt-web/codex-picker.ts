@@ -7,8 +7,8 @@ import { parseChatGptEffortSliderState, parseChatGptEffortStepperState } from ".
 export const CODEX_WEB_COMPOSER_SELECTOR = '[data-codex-composer="true"][contenteditable="true"]';
 const SIDEBAR = "#app-shell-sidebar";
 const CODEX_ITEM = '[id$="-builtin:codex"]';
-const PICKER_TRIGGER = [
-  '[data-codex-intelligence-trigger="true"]',
+const CODEX_INTEL_TRIGGER = '[data-codex-intelligence-trigger="true"]';
+const MODEL_GROUP_TRIGGER = [
   'button:has([class*="ModelPickerTriggerModelGroup-"])',
   '[role="combobox"]:has([class*="ModelPickerTriggerModelGroup-"])',
 ].join(", ");
@@ -197,9 +197,30 @@ export async function enterChatGptCodexMode(page: Page): Promise<void> {
       if ((await composer.count()) === 1) return;
       if (!selectedCodex && (await item.count()) === 1) {
         stage = "codex-select";
-        await item.click({ timeout: CONTROL_TIMEOUT });
-        selectedCodex = true;
-        stage = "composer";
+        const timeout = Math.min(CONTROL_TIMEOUT, deadline - Date.now());
+        if (timeout <= 0) break;
+        try {
+          try {
+            await item.click({ timeout });
+          } catch (clickError) {
+            if (clickError instanceof Error && clickError.name === "TimeoutError") {
+              throw clickError;
+            }
+            await item.press("Enter", { timeout });
+          }
+          selectedCodex = true;
+          stage = "composer";
+        } catch (error) {
+          if (
+            !(error instanceof Error && error.name === "TimeoutError") ||
+            page.isClosed() ||
+            Date.now() >= deadline
+          ) {
+            throw error;
+          }
+          await dismissChatGptPaymentDialogIfPresent(page);
+          openedAt = 0;
+        }
       } else if (!selectedCodex && Date.now() - openedAt > MENU_RETRY) {
         // A click before hydration does nothing, and a late prompt closes the menu: try again.
         if (openedMenu) await closeMenu(page);
@@ -310,27 +331,38 @@ async function rows(menu: Locator): Promise<PickerRow[]> {
 }
 
 async function modelTrigger(page: Page): Promise<Locator> {
-  const known = visible(page.locator(PICKER_TRIGGER));
+  const intel = visible(page.locator(CODEX_INTEL_TRIGGER));
+  const pageGroup = visible(page.locator(MODEL_GROUP_TRIGGER));
   return firstVisible(async () => {
-    const knownCount = await known.count();
-    if (knownCount === 1) return known;
-    if (knownCount > 1) return undefined;
+    if ((await intel.count()) === 1) return intel;
 
     const composer = codexWebComposer(page);
-    if ((await composer.count()) !== 1) return undefined;
-    const main = composer.locator("xpath=ancestor::main[1]");
-    const candidates = visible(main.locator('button[aria-haspopup="menu"][aria-expanded]'));
-    let trigger: Locator | undefined;
-    for (const button of await candidates.all()) {
-      if (!(await button.isEnabled())) continue;
-      const label =
-        (await button.getAttribute("aria-label", { timeout: CONTROL_TIMEOUT })) ||
-        (await button.innerText({ timeout: CONTROL_TIMEOUT }));
-      if (!codexWebModelId(label.trim())) continue;
-      if (trigger) return undefined;
-      trigger = button;
+    if ((await composer.count()) === 1) {
+      const main = composer.locator("xpath=ancestor::main[1]");
+      const mainIntel = visible(main.locator(CODEX_INTEL_TRIGGER));
+      if ((await mainIntel.count()) === 1) return mainIntel;
+      const mainGroup = visible(main.locator(MODEL_GROUP_TRIGGER));
+      if ((await mainGroup.count()) === 1) return mainGroup;
+
+      const candidates = visible(main.locator('button[aria-haspopup="menu"][aria-expanded]'));
+      let trigger: Locator | undefined;
+      for (const button of await candidates.all()) {
+        if (!(await button.isEnabled())) continue;
+        const label =
+          (await button.getAttribute("aria-label", { timeout: CONTROL_TIMEOUT })) ||
+          (await button.innerText({ timeout: CONTROL_TIMEOUT }));
+        if (!codexWebModelId(label.trim())) continue;
+        if (trigger) {
+          trigger = undefined;
+          break;
+        }
+        trigger = button;
+      }
+      if (trigger) return trigger;
     }
-    return trigger;
+
+    if ((await pageGroup.count()) === 1) return pageGroup;
+    return undefined;
   }, "ChatGPT did not expose a unique Codex model picker trigger.");
 }
 

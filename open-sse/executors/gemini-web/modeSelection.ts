@@ -76,6 +76,7 @@ export interface GeminiWebModeDescriptor {
  * `bard-mode-option-` id, so they never match.
  */
 export const GEMINI_WEB_MODE_MENU_BUTTON = '[data-test-id="bard-mode-menu-button"]';
+export const GEMINI_MODEL_CONTROL_TIMEOUT_MS = 20_000;
 const GEMINI_WEB_MODE_OPTION = '[role="menuitemradio"][data-test-id^="bard-mode-option-"]';
 
 /**
@@ -227,7 +228,8 @@ async function isMenuSignedOut(page: GeminiAutomationPage): Promise<boolean> {
 export async function selectGeminiMenuMode(
   page: GeminiAutomationPage,
   descriptor: GeminiWebModeDescriptor,
-  timeoutMs = 5000
+  timeoutMs = 5000,
+  controlTimeoutMs = timeoutMs
 ): Promise<GeminiModeSelectionResult> {
   const sublabel = descriptor.menuSublabel;
   if (!sublabel || typeof page.evaluate !== "function" || typeof page.click !== "function") {
@@ -237,7 +239,7 @@ export async function selectGeminiMenuMode(
     await page.keyboard?.press("Escape").catch(() => {});
   };
   const button = await page
-    .waitForSelector(GEMINI_WEB_MODE_MENU_BUTTON, { timeout: timeoutMs })
+    .waitForSelector(GEMINI_WEB_MODE_MENU_BUTTON, { timeout: controlTimeoutMs })
     .catch(() => null);
   if (!button) return { confirmed: false, reason: "control_not_found", descriptor };
 
@@ -328,9 +330,12 @@ async function readIndicatorText(el: GeminiAutomationElement): Promise<string | 
 export async function selectGeminiUiMode(
   page: GeminiAutomationPage,
   descriptor: GeminiWebModeDescriptor,
-  timeoutMs = 5000
+  timeoutMs = 5000,
+  controlTimeoutMs = timeoutMs
 ): Promise<GeminiModeSelectionResult> {
-  if (descriptor.menuSublabel) return selectGeminiMenuMode(page, descriptor, timeoutMs);
+  if (descriptor.menuSublabel) {
+    return selectGeminiMenuMode(page, descriptor, timeoutMs, controlTimeoutMs);
+  }
 
   const { toggleSelector, activeIndicatorSelector, expectedIndicatorPattern } = descriptor;
   if (!toggleSelector || !activeIndicatorSelector || !expectedIndicatorPattern) {
@@ -338,7 +343,7 @@ export async function selectGeminiUiMode(
   }
 
   const toggle = await page
-    .waitForSelector(toggleSelector, { timeout: timeoutMs })
+    .waitForSelector(toggleSelector, { timeout: controlTimeoutMs })
     .catch(() => null);
   if (!toggle) return { confirmed: false, reason: "control_not_found", descriptor };
 
@@ -375,13 +380,13 @@ export async function selectGeminiModel(
   page: GeminiAutomationPage,
   modelId: string,
   timeoutMs?: number,
-  // Fork (phase5): task mode asked to verify the default mode too. Upstream's menu
-  // path always verifies, so the flag is kept only for call-site compatibility.
-  _verifyDefault = false
+  verifyDefault = false
 ): Promise<GeminiModeSelectionResult> {
   const descriptor = resolveGeminiModelMode(modelId);
   if (!descriptor) return { confirmed: false, reason: "unknown_model" };
-  return selectGeminiUiMode(page, descriptor, timeoutMs);
+  const controlTimeoutMs =
+    timeoutMs ?? (verifyDefault ? GEMINI_MODEL_CONTROL_TIMEOUT_MS : undefined);
+  return selectGeminiUiMode(page, descriptor, timeoutMs, controlTimeoutMs);
 }
 
 /** Select + verify the Extended Thinking control (#13381 follow-up). */

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Locator, Page } from "playwright-core";
 import test from "node:test";
 import { loadPatchright } from "../../open-sse/utils/optionalPatchright.ts";
 import { isChatGptWebCodexModel } from "../../src/shared/constants/chatgptWebCodex.ts";
@@ -891,5 +892,96 @@ test(
       assert.equal(await codexWebComposer(page).count(), 1);
       assert.equal(await page.locator("body").getAttribute("data-billing-clicked"), null);
     });
+
+    const multipleTriggersFixture = `<!doctype html>
+      <div id="app-shell-sidebar">
+        <button aria-haspopup="menu" aria-expanded="false">
+          <span class="ModelPickerTriggerModelGroup-sidebar">Regular Chat</span>
+        </button>
+      </div>
+      <main>
+        <div contenteditable="true" data-codex-composer="true" style="min-height: 20px">Ready</div>
+        <button data-codex-intelligence-trigger="true" aria-haspopup="menu" aria-controls="pm" aria-expanded="false"
+          onclick="pm.hidden=false;this.setAttribute('aria-expanded','true')">
+          <span class="ModelPickerTriggerModelGroup-codex">GPT-6.2 Sol</span>
+        </button>
+        <div id="pm" role="menu" hidden>
+          <button role="menuitemradio" aria-checked="true">GPT-6.2 Sol</button>
+          <button role="menuitemradio" aria-checked="false">Low</button>
+        </div>
+      </main>`;
+    await withSliderPage(multipleTriggersFixture, async (page) => {
+      const models = await readChatGptCodexPicker(page);
+      assert.deepEqual(
+        models.map((m) => m.id),
+        ["gpt-6.2-sol"]
+      );
+    });
   }
 );
+
+test("enterChatGptCodexMode recovers when Codex item click times out", async () => {
+  let composerVisible = false;
+  let menuOpen = false;
+  let itemClickCalls = 0;
+  const makeLoc = (kind: string): Locator => {
+    const loc = {
+      filter: () => loc,
+      and: () => loc,
+      or: () => loc,
+      first: () => loc,
+      locator: (sel: string) => {
+        if (sel.includes("builtin:codex")) return makeLoc("codexItem");
+        if (sel.includes("explore") || sel.includes("more")) return makeLoc("trigger");
+        if (sel.includes("data-codex-composer")) return makeLoc("composer");
+        return makeLoc("other");
+      },
+      getByRole: (_role: string, opts?: { name?: RegExp }) => {
+        if (opts?.name?.test("explore")) return makeLoc("exploreTrigger");
+        return makeLoc("empty");
+      },
+      count: async () => {
+        if (kind === "composer") return composerVisible ? 1 : 0;
+        if (kind === "codexItem") return menuOpen ? 1 : 0;
+        if (kind === "exploreTrigger") return 1;
+        return 0;
+      },
+      click: async () => {
+        if (kind === "exploreTrigger") {
+          menuOpen = true;
+          return;
+        }
+        if (kind === "codexItem") {
+          itemClickCalls += 1;
+          if (itemClickCalls === 1) {
+            menuOpen = false;
+            throw Object.assign(new Error("Timeout"), { name: "TimeoutError" });
+          }
+          composerVisible = true;
+        }
+      },
+      press: async () => {
+        composerVisible = true;
+      },
+    } as unknown as Locator;
+    return loc;
+  };
+  const page = {
+    url: () => "https://chatgpt.com/",
+    isClosed: () => false,
+    getByRole: () => makeLoc("empty"),
+    locator: (sel: string) => {
+      if (sel.includes("data-codex-composer")) return makeLoc("composer");
+      if (sel.includes("builtin:codex")) return makeLoc("codexItem");
+      return makeLoc("sidebar");
+    },
+    keyboard: {
+      press: async () => {
+        menuOpen = false;
+      },
+    },
+  } as unknown as Page;
+  await enterChatGptCodexMode(page);
+  assert.equal(itemClickCalls, 2);
+  assert.equal(composerVisible, true);
+});

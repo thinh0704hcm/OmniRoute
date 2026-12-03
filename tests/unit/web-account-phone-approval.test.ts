@@ -378,3 +378,83 @@ test(
     }
   }
 );
+
+test(
+  'Google sign-in matches identifier input with autocomplete="username webauthn" after slow page hydration',
+  { skip: !executablePath && "Patchright Chromium is unavailable", timeout: 30_000 },
+  async () => {
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const context = await browser.newContext();
+      let submittedEmail = "";
+      let submittedPassword = "";
+      await context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin === google && url.pathname === "/ServiceLogin") {
+          return route.fulfill({
+            contentType: "text/html",
+            body: `<!doctype html>
+              <div id="mount">Loading</div>
+              <script>
+                // Delay hydration >2.5s while submittedAt is still unset from initial load.
+                setTimeout(() => {
+                  document.getElementById("mount").innerHTML = \`
+                    <form id="f">
+                      <input type="text" name="identifier" autocomplete="username webauthn" aria-label="Email or phone">
+                      <button type="button" id="next">Next</button>
+                    </form>\`;
+                  document.getElementById("next").onclick = () => {
+                    const email = document.querySelector('input[name="identifier"]').value;
+                    location.href = "/v3/signin/challenge/pwd?email=" + encodeURIComponent(email);
+                  };
+                }, 2600);
+              </script>`,
+          });
+        }
+        if (url.origin === google && url.pathname === "/v3/signin/challenge/pwd") {
+          submittedEmail = url.searchParams.get("email") || "";
+          return route.fulfill({
+            contentType: "text/html",
+            body: `<!doctype html>
+              <input type="password" name="Passwd" autocomplete="current-password">
+              <button type="button" id="next">Next</button>
+              <script>
+                document.getElementById("next").onclick = () => {
+                  const pw = document.querySelector('input[name="Passwd"]').value;
+                  location.href = "/v3/signin/challenge/totp?pw=" + encodeURIComponent(pw);
+                };
+              </script>`,
+          });
+        }
+        if (url.origin === google && url.pathname === "/v3/signin/challenge/totp") {
+          submittedPassword = url.searchParams.get("pw") || "";
+          return route.fulfill({
+            contentType: "text/html",
+            body: `<!doctype html><p>Enter a verification code from your authenticator app</p>
+              <input type="tel" name="totpPin" autocomplete="one-time-code webauthn">
+              <button type="button" id="verify">Next</button>
+              <script>
+                document.getElementById("verify").onclick = () => {
+                  location.href = "${gemini}/app";
+                };
+              </script>`,
+          });
+        }
+        if (url.origin === gemini) {
+          await context.addCookies([
+            { name: "__Secure-1PSID", value: "fixture-cookie", url: gemini },
+          ]);
+          return route.fulfill({ contentType: "text/html", body: app });
+        }
+        return route.abort();
+      });
+      const page = await context.newPage();
+      await signInWebAccountPage(page, provider, withSeed, AbortSignal.timeout(20_000));
+      assert.equal(submittedEmail, "phone-fixture@example.test");
+      assert.equal(submittedPassword, "fixture-password");
+      assert.equal(new URL(page.url()).origin, gemini);
+    } finally {
+      await browser.close();
+    }
+  }
+);

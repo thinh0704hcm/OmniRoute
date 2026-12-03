@@ -21,7 +21,6 @@ import {
 import {
   assertWebAccountPageSignedIn,
   borrowWebAccount,
-  withWebAccountPage,
   WebAccountLoginError,
   type WebAccountSession,
 } from "../utils/webAccountLogin.ts";
@@ -397,22 +396,25 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
       let refreshCatalog: () => Promise<typeof catalog>;
       let storageStatePath: string | undefined;
       if (useAccountLogin) {
+        login = await borrowWebAccount(
+          "chatgpt-web-codex",
+          connectionId,
+          encodedCredentials,
+          loginOptions
+        );
+        const borrowed = login;
         refreshCatalog = async () => {
-          const models = await withWebAccountPage(
-            "chatgpt-web-codex",
-            connectionId,
-            encodedCredentials,
-            loginOptions,
-            async (page) => {
-              await page.goto("https://chatgpt.com/", {
-                waitUntil: "domcontentloaded",
-                timeout: 25_000,
-              });
-              await assertWebAccountPageSignedIn(page, "chatgpt-web-codex");
-              return readChatGptCodexPicker(page);
-            }
-          );
-          return rememberCatalog(models);
+          const page = await borrowed.context.newPage();
+          try {
+            await page.goto("https://chatgpt.com/", {
+              waitUntil: "domcontentloaded",
+              timeout: 25_000,
+            });
+            await assertWebAccountPageSignedIn(page, "chatgpt-web-codex");
+            return rememberCatalog(await readChatGptCodexPicker(page));
+          } finally {
+            await page.close().catch(() => {});
+          }
         };
       } else {
         const storedStatePath = ensureConnectionStorageStateFromCredential(connectionId, secrets);
@@ -457,14 +459,6 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
             catalog,
             refreshCatalog
           );
-      if (useAccountLogin) {
-        login = await borrowWebAccount(
-          "chatgpt-web-codex",
-          connectionId,
-          encodedCredentials,
-          loginOptions
-        );
-      }
       const maps = toolMaps(parsed);
       const events = new AsyncEventQueue<AdapterEvent>();
       const incoming = {
@@ -674,6 +668,7 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
       );
       return wrapped(new Response(stream, { status: 200, headers: SSE_HEADERS }), expandedBody);
     } catch (error) {
+      if (error instanceof WebAccountLoginError) login?.invalidate();
       await login?.release();
       if (error instanceof DOMException && error.name === "AbortError" && isInstanceDraining()) {
         return wrapped(canonicalErrorResponse(499, error.message), input.body);

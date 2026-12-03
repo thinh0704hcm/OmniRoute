@@ -27,11 +27,18 @@ const GEMINI_ORIGIN = "https://gemini.google.com";
 const OPENAI_LOGIN_ORIGIN = "https://auth.openai.com";
 const GOOGLE_LOGIN_ORIGIN = "https://accounts.google.com";
 const GOOGLE_TRANSIT_ORIGIN = /^https:\/\/(?:accounts\.youtube\.com|(?:www|gds)\.google\.com)$/i;
+const EMAIL_INPUT =
+  'input[type="email"], input[autocomplete~="username"], input[name="identifier"]';
+const PASSWORD_INPUT = 'input[type="password"], input[autocomplete~="current-password"]';
+const OTP_INPUT =
+  'input[name="totpPin"], input[autocomplete~="one-time-code"], input[name="code"], input[name="otp"]';
 const GEMINI_URL = `${GEMINI_ORIGIN}/app`;
 const GEMINI_SIGN_IN = [
   'a[href^="https://accounts.google.com/ServiceLogin" i]',
   'a[href^="https://accounts.google.com/signin" i]',
   'a[href^="https://accounts.google.com/v3/signin/" i]',
+  "gem-button.mavatar-sign-in-button",
+  '[data-test-id="mode-picker-sign-in-button"]',
 ]
   .map((selector) => `${selector}:not(:is(model-response, user-query) *)`)
   .join(", ");
@@ -297,7 +304,7 @@ export async function signInWebAccountPage(
   let waitingForPhone = false;
   let reportedNumber: string | undefined;
   let unknownSince = 0;
-  let submittedAt = 0;
+  let submittedAt = Date.now();
   let entryRetries = 0;
   let paymentDismissedAt = 0;
   let transitSince = 0;
@@ -353,7 +360,7 @@ export async function signInWebAccountPage(
       }
       if (!gemini && !fields.has("account")) {
         // ChatGPT now hosts the email step on chatgpt.com/auth/login itself.
-        const email = visible(page.locator('input[type="email"], input[autocomplete="username"]'));
+        const email = visible(page.locator(EMAIL_INPUT));
         if (await email.count()) {
           fields.add("entry");
           fields.add("account");
@@ -461,13 +468,9 @@ export async function signInWebAccountPage(
       ) {
         stopAtChallenge("ChatGPT requires a push approval. Sign in with ChatGPT directly.");
       }
-      const email = visible(page.locator('input[type="email"], input[autocomplete="username"]'));
-      const passwordField = visible(page.locator('input[type="password"]'));
-      const code = visible(
-        page.locator(
-          'input[name="totpPin"], input[autocomplete="one-time-code"], input[name="code"], input[name="otp"]'
-        )
-      );
+      const email = visible(page.locator(EMAIL_INPUT));
+      const passwordField = visible(page.locator(PASSWORD_INPUT));
+      const code = visible(page.locator(OTP_INPUT));
       const authenticator =
         url?.pathname.includes("/challenge/totp") ||
         (await visible(page.locator('input[name="totpPin"]')).count()) > 0 ||
