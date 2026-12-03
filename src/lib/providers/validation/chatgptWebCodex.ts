@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { chatGptWebCodexRuntimeHeaded } from "@/shared/constants/chatgptWebCodex";
 
 import { CHATGPT_WEB_CODEX_CONNECTOR_NAME } from "@/shared/constants/chatgptWebCodex";
+import { resolvePlaywrightProxy } from "@omniroute/open-sse/services/browserPool.ts";
 import { inspectBrowserLoginCapabilities } from "@omniroute/open-sse/vendor/codex-chatgpt-web/browser-login.ts";
 import { decodeChatGptWebCodexSecrets } from "@omniroute/open-sse/executors/chatgpt-web-codex/credentials.ts";
 import {
@@ -75,6 +76,7 @@ export async function validateChatGptWebCodexProvider({
     else ensureConnectionStorageStateFromCredential(validationId, secrets);
     let capabilities;
     try {
+      const proxy = await resolvePlaywrightProxy("chatgpt-web-codex");
       capabilities = await inspectBrowserLoginCapabilities({
         appName: CHATGPT_WEB_CODEX_CONNECTOR_NAME,
         regularChat: true,
@@ -84,6 +86,7 @@ export async function validateChatGptWebCodexProvider({
         headed: chatGptWebCodexRuntimeHeaded(),
         proAvailable: false,
         autoApproveToolCalls: false,
+        ...(proxy ? { proxy } : {}),
       });
     } catch (error) {
       rmSync(paths.root, { recursive: true, force: true });

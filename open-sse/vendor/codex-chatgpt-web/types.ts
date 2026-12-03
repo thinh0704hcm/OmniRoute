@@ -1,4 +1,5 @@
 /* Adapted from miuuyy/codex-chatgpt-web v4.0.7 commit b59d7dc51b84fb1f465ff1d00f5207f3b2b4a494 (MIT). */
+import type { BrowserContextOptions } from "playwright-core";
 import type { WebAccountSession } from "../../utils/webAccountLogin.ts";
 import type { ChatGptBrowserLaunchError } from "./adapters/chatgpt-web/adapter-error";
 
@@ -308,6 +309,8 @@ export interface CodexProviderConfig {
     stallTimeoutSec?: number;
     /** Keep the single controlled browser visible. */
     headed?: boolean;
+    /** Optional Playwright proxy settings applied to ChatGPT browser contexts. */
+    proxy?: BrowserContextOptions["proxy"];
     /** Attach the turn-bound Codex MCP capability for every connector-capable Web model. */
     localToolsEnabled?: boolean;
     /** Return text-encoded function requests for Codex to execute. */

@@ -632,17 +632,28 @@ export async function verifyGeminiTaskPage(page: Page): Promise<void> {
   }
 }
 
+const WEB_ACCOUNT_PROXY_PROVIDER: Record<WebAccountProvider, string> = {
+  "gemini-web-task": "gemini-web",
+  "chatgpt-web-codex": "chatgpt-web-codex",
+};
+
+async function withResolvedWebAccountProxy<T extends WebAccountLoginOptions>(
+  provider: WebAccountProvider,
+  options: T
+): Promise<T> {
+  if (options.proxy) return options;
+  const { resolvePlaywrightProxy } = await import("../services/browserPool.ts");
+  const proxy = await resolvePlaywrightProxy(WEB_ACCOUNT_PROXY_PROVIDER[provider]);
+  return proxy ? { ...options, proxy } : options;
+}
+
 export async function probeWebAccountLogin(
   provider: WebAccountProvider,
   credential: string,
   options: ProbeOptions = {},
   _connectionId?: string
 ) {
-  if (provider === "gemini-web-task") {
-    const { resolvePlaywrightProxy } = await import("../services/browserPool.ts");
-    const proxy = await resolvePlaywrightProxy("gemini-web");
-    if (proxy) options = { ...options, proxy };
-  }
+  options = await withResolvedWebAccountProxy(provider, options);
   const read = async (page: Page) => {
     if (provider === "gemini-web-task") {
       await verifyGeminiTaskPage(page);
@@ -702,6 +713,9 @@ export async function borrowWebAccount(
   credential: string,
   options: WebAccountLoginOptions = {}
 ) {
+  if (provider === "chatgpt-web-codex") {
+    options = await withResolvedWebAccountProxy(provider, options);
+  }
   return borrow(provider, credential, options);
 }
 
@@ -849,6 +863,9 @@ export async function withWebAccountPage<T>(
   options: WebAccountLoginOptions,
   read: (page: Page) => Promise<T>
 ): Promise<T> {
+  if (provider === "chatgpt-web-codex") {
+    options = await withResolvedWebAccountProxy(provider, options);
+  }
   return withSessionPage(provider, credential, { ...options, restoreOnly: true }, read);
 }
 

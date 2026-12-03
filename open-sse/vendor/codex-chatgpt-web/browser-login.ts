@@ -38,6 +38,7 @@ export type BrowserLoginConfig = Pick<
   chromeExecutablePath?: string;
   cdpEndpoint?: string;
   regularChat?: boolean;
+  proxy?: BrowserContextOptions["proxy"];
 };
 
 interface LoginVerificationMarker {
@@ -62,10 +63,14 @@ interface LoginVerificationMarker {
 export async function browserContextForStoredState(
   browser: Browser,
   storageState: NonNullable<BrowserContextOptions["storageState"]>,
-  reusePersistentCdpContext: boolean
+  reusePersistentCdpContext: boolean,
+  proxy?: BrowserContextOptions["proxy"]
 ): Promise<{ context: BrowserContext; owned: boolean }> {
   if (!reusePersistentCdpContext) {
-    return { context: await browser.newContext({ storageState }), owned: true };
+    return {
+      context: await browser.newContext({ storageState, ...(proxy ? { proxy } : {}) }),
+      owned: true,
+    };
   }
   const context = browser.contexts()[0];
   if (!context) {
@@ -113,7 +118,7 @@ export function writeVerificationMarker(
 }
 
 export async function withStoredChatGptBrowserPage<T>(
-  config: Pick<BrowserLoginConfig, "chromeExecutablePath" | "cdpEndpoint" | "headed">,
+  config: Pick<BrowserLoginConfig, "chromeExecutablePath" | "cdpEndpoint" | "headed" | "proxy">,
   storageState: NonNullable<BrowserContextOptions["storageState"]>,
   read: (page: Page) => Promise<T>
 ): Promise<T> {
@@ -128,7 +133,8 @@ export async function withStoredChatGptBrowserPage<T>(
       : await browserContextForStoredState(
           verifierBrowser,
           storageState,
-          Boolean(config.cdpEndpoint)
+          Boolean(config.cdpEndpoint),
+          config.proxy
         );
     let verifierPage: Page | undefined;
     try {

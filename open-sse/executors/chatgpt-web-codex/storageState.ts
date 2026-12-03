@@ -148,21 +148,45 @@ export function ensureConnectionStorageStateFromCredential(
     const normalizedStorageState = normalizeStorageStateForPlaywright(credential.storageState);
     const fingerprint = stateFingerprint(normalizedStorageState);
     const requiresVerification = credential.requiresBrowserVerification === true;
-    if (existsSync(paths.storageStatePath) && existsSync(markerPath)) {
+    let existingMarker: Record<string, unknown> | undefined;
+    if (existsSync(markerPath)) {
       try {
-        const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
-        if (
-          marker.version === 1 &&
-          marker.storageStateFingerprint === fingerprint &&
-          ((marker.authenticated === true && marker.pendingBrowserVerification !== true) ||
-            (requiresVerification && marker.pendingBrowserVerification === true))
-        ) {
-          return paths.storageStatePath;
+        const parsed = JSON.parse(readFileSync(markerPath, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          existingMarker = parsed as Record<string, unknown>;
         }
       } catch {
         // Rebuild the protected local working copy below.
       }
     }
+    if (
+      existsSync(paths.storageStatePath) &&
+      existingMarker &&
+      existingMarker.version === 1 &&
+      existingMarker.storageStateFingerprint === fingerprint &&
+      ((existingMarker.authenticated === true &&
+        existingMarker.pendingBrowserVerification !== true) ||
+        (requiresVerification && existingMarker.pendingBrowserVerification === true))
+    ) {
+      return paths.storageStatePath;
+    }
+    const preservedCapabilities =
+      !requiresVerification &&
+      existingMarker?.version === 1 &&
+      existingMarker.authenticated === true &&
+      existingMarker.pendingBrowserVerification !== true
+        ? {
+            ...(typeof existingMarker.capabilityProbeVersion === "number"
+              ? { capabilityProbeVersion: existingMarker.capabilityProbeVersion }
+              : {}),
+            ...(typeof existingMarker.solAvailable === "boolean"
+              ? { solAvailable: existingMarker.solAvailable }
+              : {}),
+            ...(typeof existingMarker.proAvailable === "boolean"
+              ? { proAvailable: existingMarker.proAvailable }
+              : {}),
+          }
+        : {};
     atomicWriteFile(paths.storageStatePath, `${JSON.stringify(normalizedStorageState)}\n`);
     atomicWriteFile(
       markerPath,
@@ -172,6 +196,7 @@ export function ensureConnectionStorageStateFromCredential(
         ...(requiresVerification ? {} : { verifiedAt: new Date().toISOString() }),
         storageStateFingerprint: fingerprint,
         pendingBrowserVerification: requiresVerification,
+        ...preservedCapabilities,
       })}\n`
     );
     return paths.storageStatePath;

@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core";
 import { chatGptWebCodexRuntimeHeaded } from "@/shared/constants/chatgptWebCodex";
+import { resolvePlaywrightProxy } from "../../services/browserPool.ts";
 import { withWebAccountPage } from "../../utils/webAccountLogin.ts";
 import {
   isLegacySessWebAccountCredential,
@@ -39,6 +40,7 @@ export async function probeChatGptWebCodexBrowser<T>(
   const chromeExecutablePath = detectChromeExecutable(
     typeof data?.chromeExecutablePath === "string" ? data.chromeExecutablePath : undefined
   );
+  const proxy = await resolvePlaywrightProxy("chatgpt-web-codex");
   if (isWebAccountCredential(credential)) {
     return withWebAccountPage(
       "chatgpt-web-codex",
@@ -46,6 +48,7 @@ export async function probeChatGptWebCodexBrowser<T>(
       credential,
       {
         chromeExecutablePath,
+        ...(proxy ? { proxy } : {}),
       },
       read
     );
@@ -64,6 +67,7 @@ export async function probeChatGptWebCodexBrowser<T>(
       chromeExecutablePath,
       cdpEndpoint,
       headed: chatGptWebCodexRuntimeHeaded(),
+      ...(proxy ? { proxy } : {}),
     },
     state,
     read

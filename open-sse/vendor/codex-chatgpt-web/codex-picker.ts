@@ -203,10 +203,26 @@ export async function enterChatGptCodexMode(page: Page): Promise<void> {
           try {
             await item.click({ timeout });
           } catch (clickError) {
-            if (clickError instanceof Error && clickError.name === "TimeoutError") {
+            const isTimeout = clickError instanceof Error && clickError.name === "TimeoutError";
+            if (isTimeout && (await item.count()) !== 1) {
               throw clickError;
             }
-            await item.press("Enter", { timeout });
+            let pressFailed = false;
+            try {
+              const fallbackTimeout = Math.min(2_000, Math.max(500, deadline - Date.now()));
+              await item.press("Enter", { timeout: fallbackTimeout });
+            } catch {
+              pressFailed = true;
+            }
+            if ((await item.count()) === 1 && (await codexWebComposer(page).count()) === 0) {
+              try {
+                await item.dispatchEvent("click");
+              } catch (dispatchError) {
+                if (pressFailed) throw dispatchError;
+              }
+            } else if (pressFailed) {
+              throw clickError;
+            }
           }
           selectedCodex = true;
           stage = "composer";
@@ -380,12 +396,52 @@ async function menuFor(page: Page, trigger: Locator): Promise<Locator> {
   }, "ChatGPT did not open a unique Codex picker menu.");
 }
 
+async function isLocatorDisabled(locator: Locator): Promise<boolean> {
+  if ((await locator.count()) !== 1) return false;
+  const ariaDisabled = await locator.getAttribute("aria-disabled").catch(() => null);
+  if (ariaDisabled === "true") return true;
+  const disabled = await locator.getAttribute("disabled").catch(() => null);
+  return disabled !== null && disabled !== "false";
+}
+
+async function findEffortControl(menu: Locator) {
+  const slider = visible(menu.locator('[role="slider"]'));
+  const native = (await slider.count()) === 1;
+  const control = native ? slider : visible(menu.locator('[role="menuitem"]:has([role="status"])'));
+  if ((await control.count()) !== 1) return undefined;
+  // ChatGPT nests an ARIA-only slider inside a focusable menu row that owns the arrow keys.
+  const row = native ? control.locator("xpath=ancestor::*[@role='menuitem'][1]") : control;
+  const rowCount = await row.count();
+  if ((await isLocatorDisabled(control)) || (rowCount === 1 && (await isLocatorDisabled(row)))) {
+    return undefined;
+  }
+  return { menu, control, native, keyTarget: rowCount === 1 ? row : control };
+}
+
+async function hasActiveEffortView(menu: Locator): Promise<boolean> {
+  const toggle = visible(menu.locator(MODEL_VIEW_TOGGLE));
+  if ((await toggle.count()) !== 1) return false;
+  return Boolean(await findEffortControl(menu));
+}
+
+async function ensureModelsView(menu: Locator): Promise<void> {
+  const toggle = visible(menu.locator(MODEL_VIEW_TOGGLE));
+  if ((await toggle.count()) !== 1) return;
+  await toggle.click({ timeout: CONTROL_TIMEOUT });
+  const transitionDeadline = Date.now() + 1_000;
+  while (Date.now() < transitionDeadline && (await hasActiveEffortView(menu))) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
 async function modelRows(page: Page) {
   const trigger = await modelTrigger(page);
   const menu = await menuFor(page, trigger);
-  if (!(await rows(menu)).some(({ label }) => codexWebModelId(label))) {
-    const toggle = visible(menu.locator(MODEL_VIEW_TOGGLE));
-    if ((await toggle.count()) === 1) await toggle.click({ timeout: CONTROL_TIMEOUT });
+  if (
+    (await hasActiveEffortView(menu)) ||
+    !(await rows(menu)).some(({ label }) => codexWebModelId(label))
+  ) {
+    await ensureModelsView(menu);
   }
   return firstVisible(async () => {
     const choices = (await rows(menu)).flatMap((row) => {
@@ -465,17 +521,7 @@ async function locateEffortControl(
   trigger: Locator
 ): Promise<EffortControl | undefined> {
   const menu = await menuFor(page, trigger);
-  const findControl = async () => {
-    const slider = visible(menu.locator('[role="slider"]'));
-    const native = (await slider.count()) === 1;
-    const control = native
-      ? slider
-      : visible(menu.locator('[role="menuitem"]:has([role="status"])'));
-    if ((await control.count()) !== 1) return undefined;
-    // ChatGPT nests an ARIA-only slider inside a focusable menu row that owns the arrow keys.
-    const row = native ? control.locator("xpath=ancestor::*[@role='menuitem'][1]") : control;
-    return { menu, control, native, keyTarget: (await row.count()) === 1 ? row : control };
-  };
+  const findControl = () => findEffortControl(menu);
   const found = await findControl();
   if (found) return found;
   const toggle = visible(menu.locator(MODEL_VIEW_TOGGLE));
@@ -695,9 +741,8 @@ async function applyPickerSelection(
     }
     if (!confirmedByTrigger) {
       const menu = await menuFor(page, trigger);
-      if (!(await readVisibleModels(menu)).length) {
-        const toggle = visible(menu.locator(MODEL_VIEW_TOGGLE));
-        if ((await toggle.count()) === 1) await toggle.click({ timeout: CONTROL_TIMEOUT });
+      if ((await hasActiveEffortView(menu)) || !(await readVisibleModels(menu)).length) {
+        await ensureModelsView(menu);
       }
       await firstVisible(async () => {
         const selected = (await readVisibleModels(menu)).find(({ checked }) => checked);

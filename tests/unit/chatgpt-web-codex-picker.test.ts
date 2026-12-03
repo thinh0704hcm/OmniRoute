@@ -985,3 +985,195 @@ test("enterChatGptCodexMode recovers when Codex item click times out", async () 
   assert.equal(itemClickCalls, 2);
   assert.equal(composerVisible, true);
 });
+
+test("selectChatGptCodexPicker toggles overlapping unified picker out of Effort View to switch model and effort", async () => {
+  const makeOverlappingFixture = (autoReturnToEffort: boolean) => `<!doctype html>
+      <div contenteditable="true" role="textbox" data-codex-composer="true" style="min-height:20px"></div>
+      <button id="model" data-codex-intelligence-trigger="true" aria-haspopup="menu" aria-controls="models" aria-expanded="false" onclick="toggleMenu()">
+        <span class="ModelPickerTriggerModelGroup-fixture" id="triggerLabel">GPT-6.2 Sol Light</span>
+      </button>
+      <div id="models" role="menu" hidden>
+        <button id="viewToggle" data-model-picker-view-toggle="true" onclick="toggleView()">
+          <span id="toggleText">GPT-6.2 Sol\nLight</span>
+        </button>
+        <div role="menuitem" tabindex="-1" aria-label="Power" data-reasoning-slider="true" id="powerRow" style="min-height:20px">
+          <div role="slider" id="slider" aria-valuemin="0" aria-valuemax="3" aria-valuenow="0" style="min-height:10px"></div>
+          <span role="status" id="effortStatus"></span>
+        </div>
+        <div id="modelRowsPanel">
+          <button role="menuitemradio" id="optSol" aria-checked="true" onclick="chooseModel('GPT-6.2 Sol')">GPT-6.2 Sol</button>
+          <button role="menuitemradio" id="optAstra" aria-checked="false" onclick="chooseModel('GPT-6.2 Astra')">GPT-6.2 Astra</button>
+          <button role="menuitemradio" id="optTerra" aria-checked="false" onclick="chooseModel('GPT-6.1 Terra')">GPT-6.1 Terra</button>
+        </div>
+      </div>
+      <script>
+        const labels = ["Light", "Standard", "Extended", "Max"];
+        let currentModel = "GPT-6.2 Sol";
+        let currentEffort = 0;
+        let modelsView = false;
+        const autoReturnToEffort = ${autoReturnToEffort};
+        function sync() {
+          const effortLabel = labels[currentEffort];
+          triggerLabel.textContent = currentModel + " " + effortLabel;
+          toggleText.textContent = currentModel + "\\n" + effortLabel;
+          slider.setAttribute("aria-valuenow", String(currentEffort));
+          effortStatus.textContent = currentModel + " " + effortLabel + ", " + (currentEffort + 1) + " of 4.";
+          optSol.setAttribute("aria-checked", String(currentModel === "GPT-6.2 Sol"));
+          optAstra.setAttribute("aria-checked", String(currentModel === "GPT-6.2 Astra"));
+          optTerra.setAttribute("aria-checked", String(currentModel === "GPT-6.1 Terra"));
+          if (modelsView) {
+            powerRow.setAttribute("aria-disabled", "true");
+          } else {
+            powerRow.removeAttribute("aria-disabled");
+          }
+        }
+        sync();
+        function toggleMenu() {
+          models.hidden = !models.hidden;
+          model.setAttribute("aria-expanded", String(!models.hidden));
+          if (!models.hidden) {
+            modelsView = false;
+            sync();
+          }
+        }
+        function toggleView() {
+          modelsView = !modelsView;
+          sync();
+        }
+        function chooseModel(name) {
+          // Real overlapping menu only processes model selection after entering Models View.
+          if (!modelsView) return;
+          currentModel = name;
+          currentEffort = 0;
+          if (autoReturnToEffort) modelsView = false;
+          sync();
+        }
+        powerRow.addEventListener("keydown", (event) => {
+          if (modelsView) return;
+          if (event.key === "ArrowRight") {
+            currentEffort = Math.min(3, currentEffort + 1);
+            sync();
+          } else if (event.key === "ArrowLeft") {
+            currentEffort = Math.max(0, currentEffort - 1);
+            sync();
+          }
+        });
+        document.addEventListener("keydown", (event) => {
+          if (event.key === "Escape") {
+            models.hidden = true;
+            model.setAttribute("aria-expanded", "false");
+          }
+        });
+      </script>`;
+
+  await withSliderPage(makeOverlappingFixture(true), async (page) => {
+    await selectChatGptCodexPicker(page, { modelId: "gpt-6.2-astra", effort: "medium" });
+    assert.match((await page.locator("#triggerLabel").innerText()).trim(), /^GPT-6\.2 Astra/);
+    assert.equal(await page.locator("#optAstra").getAttribute("aria-checked"), "true");
+    assert.equal(await page.locator("#slider").getAttribute("aria-valuenow"), "1");
+    assert.match(await page.locator("#effortStatus").innerText(), /GPT-6\.2 Astra Standard/);
+  });
+
+  await withSliderPage(makeOverlappingFixture(false), async (page) => {
+    await selectChatGptCodexPicker(page, { modelId: "gpt-6.2-astra", effort: "high" });
+    assert.match((await page.locator("#triggerLabel").innerText()).trim(), /^GPT-6\.2 Astra/);
+    assert.equal(await page.locator("#optAstra").getAttribute("aria-checked"), "true");
+    assert.equal(await page.locator("#slider").getAttribute("aria-valuenow"), "2");
+    assert.match(await page.locator("#effortStatus").innerText(), /GPT-6\.2 Astra Extended/);
+  });
+});
+
+test("enterChatGptCodexMode falls back to Enter and dispatchEvent when Codex item click times out while menu stays open", async () => {
+  for (const mode of ["enter", "dispatch"] as const) {
+    let composerVisible = false;
+    let menuOpen = false;
+    let itemClickCalls = 0;
+    let pressCalls = 0;
+    let dispatchCalls = 0;
+
+    const makeLoc = (kind: string): Locator => {
+      const loc = {
+        filter: () => loc,
+        and: () => loc,
+        or: () => loc,
+        first: () => loc,
+        locator: (sel: string) => {
+          if (sel.includes("builtin:codex")) return makeLoc("codexItem");
+          if (sel.includes("explore") || sel.includes("more")) return makeLoc("trigger");
+          if (sel.includes("data-codex-composer")) return makeLoc("composer");
+          return makeLoc("other");
+        },
+        getByRole: (_role: string, opts?: { name?: RegExp }) => {
+          if (opts?.name?.test("explore")) return makeLoc("exploreTrigger");
+          return makeLoc("empty");
+        },
+        count: async () => {
+          if (kind === "composer") return composerVisible ? 1 : 0;
+          if (kind === "codexItem") return menuOpen ? 1 : 0;
+          if (kind === "exploreTrigger") return 1;
+          return 0;
+        },
+        click: async () => {
+          if (kind === "exploreTrigger") {
+            menuOpen = true;
+            return;
+          }
+          if (kind === "codexItem") {
+            itemClickCalls += 1;
+            if (itemClickCalls === 1) {
+              throw Object.assign(new Error("Timeout"), { name: "TimeoutError" });
+            }
+            throw new Error(
+              "Should have recovered via Enter / dispatchEvent instead of retrying click"
+            );
+          }
+        },
+        press: async (_key: string) => {
+          if (kind === "codexItem") {
+            pressCalls += 1;
+            if (mode === "enter") {
+              menuOpen = false;
+              composerVisible = true;
+            }
+          }
+        },
+        dispatchEvent: async (type: string) => {
+          if (kind === "codexItem" && type === "click") {
+            dispatchCalls += 1;
+            if (mode === "dispatch") {
+              menuOpen = false;
+              composerVisible = true;
+            }
+          }
+        },
+      } as unknown as Locator;
+      return loc;
+    };
+
+    const page = {
+      url: () => "https://chatgpt.com/",
+      isClosed: () => false,
+      getByRole: () => makeLoc("empty"),
+      locator: (sel: string) => {
+        if (sel.includes("data-codex-composer")) return makeLoc("composer");
+        if (sel.includes("builtin:codex")) return makeLoc("codexItem");
+        return makeLoc("sidebar");
+      },
+      keyboard: {
+        press: async () => {
+          menuOpen = false;
+        },
+      },
+    } as unknown as Page;
+
+    await enterChatGptCodexMode(page);
+    assert.equal(itemClickCalls, 1, `${mode}: click should happen once`);
+    assert.equal(pressCalls, 1, `${mode}: Enter fallback should happen once`);
+    assert.equal(
+      dispatchCalls,
+      mode === "dispatch" ? 1 : 0,
+      `${mode}: dispatchEvent fallback expectation`
+    );
+    assert.equal(composerVisible, true, `${mode}: composer should become visible`);
+  }
+});

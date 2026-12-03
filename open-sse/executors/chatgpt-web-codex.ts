@@ -1,11 +1,13 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import type { BrowserContextOptions } from "playwright-core";
 
 import {
   CHATGPT_WEB_CODEX_CONNECTOR_NAME,
   chatGptWebCodexRuntimeHeaded,
 } from "@/shared/constants/chatgptWebCodex";
 
+import { resolvePlaywrightProxy } from "../services/browserPool.ts";
 import { isVerifiedNativeCodexRequest } from "../config/codexIdentity.ts";
 import { FORMATS } from "../translator/formats.ts";
 import {
@@ -246,7 +248,8 @@ function buildProviderConfig(
   route: ReturnType<typeof resolveCodexWebPickerRoute>,
   storageStatePath: string | undefined,
   connectionId: string,
-  authenticatedBrowser?: WebAccountSession
+  authenticatedBrowser?: WebAccountSession,
+  proxy?: BrowserContextOptions["proxy"]
 ): CodexProviderConfig {
   const data = record(input.credentials.providerSpecificData);
   const paths = connectionRuntimePaths(connectionId);
@@ -279,6 +282,7 @@ function buildProviderConfig(
       lunaCheckpointStatePath: paths.lunaCheckpointStatePath,
       headed: chatGptWebCodexRuntimeHeaded(),
       localToolsEnabled: false,
+      ...(proxy ? { proxy } : {}),
       textTools: true,
       conversationScope: JSON.stringify([paths.root, route.modelId, route.effort]),
       codexPickerSelection: { modelId: route.modelId, effort: route.effort },
@@ -382,7 +386,11 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
       const chromeExecutablePath = detectChromeExecutable(
         configuredString(providerData, "chromeExecutablePath")
       );
-      const loginOptions = { chromeExecutablePath };
+      const proxy = await resolvePlaywrightProxy("chatgpt-web-codex");
+      const loginOptions = {
+        chromeExecutablePath,
+        ...(proxy ? { proxy } : {}),
+      };
       let catalog = readCodexWebModelCatalog(providerData.codexWebModels);
       let inspectedPicker = false;
       const rememberCatalog = async (models: typeof catalog) => {
@@ -435,6 +443,7 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
           headed: chatGptWebCodexRuntimeHeaded(),
           proAvailable: providerData.proAvailable === true,
           autoApproveToolCalls: false,
+          ...(proxy ? { proxy } : {}),
         };
         const stored = storedBrowserLoginCapabilities(loginConfig);
         refreshCatalog = async () => {
@@ -476,7 +485,8 @@ export class ChatGptWebCodexExecutor extends BaseExecutor {
           route,
           storageStatePath,
           connectionId,
-          login
+          login,
+          proxy
         );
         const worker = ChatGptBrowserWorker.forProvider(provider);
         trackChatGptWebCodexRuntime(

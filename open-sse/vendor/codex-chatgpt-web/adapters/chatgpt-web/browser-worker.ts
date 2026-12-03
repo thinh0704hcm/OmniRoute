@@ -14,7 +14,13 @@ import { openChatGptContext, usePersistentCdpProfile } from "../../persistent-cd
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
-import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
+import type {
+  Browser,
+  BrowserContext,
+  BrowserContextOptions,
+  Locator,
+  Page,
+} from "playwright-core";
 import {
   atomicWriteFile,
   CHATGPT_CONNECTOR_NAME,
@@ -1021,6 +1027,7 @@ export interface ResolvedBrowserConfig {
   turnTimeoutMs?: number;
   headed: boolean;
   autoApproveToolCalls: boolean;
+  proxy?: BrowserContextOptions["proxy"];
 }
 
 export function chatGptTurnIsComplete(state: {
@@ -1508,6 +1515,7 @@ export function resolveBrowserConfig(provider: CodexProviderConfig): ResolvedBro
     ...(turnTimeoutMs !== undefined ? { turnTimeoutMs } : {}),
     headed: configured.headed !== false,
     autoApproveToolCalls: configured.autoApproveToolCalls === true,
+    ...(configured.proxy ? { proxy: configured.proxy } : {}),
   };
 }
 
@@ -1878,7 +1886,8 @@ export class ChatGptBrowserWorker {
           await browserContextForStoredState(
             this.browser,
             this.config.storageStatePath,
-            Boolean(this.config.cdpEndpoint)
+            Boolean(this.config.cdpEndpoint),
+            this.config.proxy
           )
         ).context;
     this.page = await this.context.newPage();
@@ -1928,7 +1937,8 @@ export class ChatGptBrowserWorker {
               await browserContextForStoredState(
                 browser,
                 this.config.storageStatePath,
-                Boolean(this.config.cdpEndpoint)
+                Boolean(this.config.cdpEndpoint),
+                this.config.proxy
               )
             ).context;
       } catch (error) {
